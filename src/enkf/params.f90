@@ -312,6 +312,10 @@ integer(i_kind),public :: pf_kddm_dart = 0
 ! pf_obs_order: 0 quicksort on sum(obloc**2) (= 1 up to roundoff, so an
 !   arbitrary order; default), 1 read-in order (stable). Skipped obs go last.
 integer(i_kind),public :: pf_obs_order = 0
+! pf_dump > 0: task 0 writes up to pf_dump weight/ensemble columns of the first
+!   tempering iteration to pf_dump.bin (input of the offline unit checks of the
+!   pf_tools routines); 0 off (default)
+integer(i_kind),public :: pf_dump = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -357,7 +361,7 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
-                   pf_obs_order
+                   pf_obs_order,pf_dump
 
 contains
 

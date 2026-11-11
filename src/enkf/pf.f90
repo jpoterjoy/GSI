@@ -77,7 +77,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
-                  pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order,&
+                  pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -145,6 +145,9 @@ integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 ! (the decision is the owner's), exchanged to set rflag on all tasks
 integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
 logical newloc
+! pf_dump columns
+integer(i_kind) ndmp, nsel
+real(r_single), allocatable, dimension(:,:) :: dmp
 ! pf_profile timers (per inner pass) and pf_diag sums
 integer(i_kind), parameter :: ntp = 13
 character(len=6), parameter :: tpname(ntp) = (/ 'wts   ','wgath ','order ','samp  ','sxch  ', &
@@ -1075,6 +1078,47 @@ temperingloop: do outniter=1,maxoutiter
         end do
       end if
 
+      ! pf_dump: -log weight columns of active state and obs variables of the
+      ! first iteration (every 37th with non-uniform weights), before beta
+      if (pf_dump > 0 .and. outniter == 1 .and. nproc == 0) then
+        allocate(dmp(nanals,pf_dump))
+        open(919,file='pf_dump.bin',form='unformatted',access='stream',status='replace')
+        write(919) int(nanals,4), real(neff,4)
+        ndmp = 0
+        nsel = 0
+        dmpx: do nb=1,nbackgrounds
+          do nn=1,nlevs_pres
+            do i=1,numptsperproc(nproc+1)
+              if ( res_x(i,nn,nb) > taper_thresh .and. maxval(wo(1:nanals,i,nn,nb)) > zero ) then
+                nsel = nsel + 1
+                if (mod(nsel,37) == 0) then
+                  ndmp = ndmp + 1
+                  dmp(:,ndmp) = wo(1:nanals,i,nn,nb)
+                  if (ndmp == pf_dump) exit dmpx
+                end if
+              end if
+            end do
+          end do
+        end do dmpx
+        write(919) int(ndmp,4)
+        write(919) dmp(:,1:ndmp)
+        ndmp = 0
+        nsel = 0
+        do nob1=1,numobsperproc(nproc+1)
+          if ( res_y(nob1) > taper_thresh .and. maxval(hwo(1:nanals,nob1)) > zero ) then
+            nsel = nsel + 1
+            if (mod(nsel,37) == 0) then
+              ndmp = ndmp + 1
+              dmp(:,ndmp) = hwo(1:nanals,nob1)
+              if (ndmp == pf_dump) exit
+            end if
+          end if
+        end do
+        write(919) int(ndmp,4)
+        write(919) dmp(:,1:ndmp)
+        deallocate(dmp)
+      end if
+
       ! Calculate regularization terms
       if (nproc == 0) then
         write(6,*) 'Calculating obs space regularization factors'
@@ -1222,6 +1266,40 @@ temperingloop: do outniter=1,maxoutiter
     !  end do
     !end if
   
+    ! pf_dump: state columns (prior, current particles, -log weights, beta) of
+    ! the first iteration after the update pass, before KDDM (every 37th with
+    ! beta > 0, non-uniform weights and non-constant particles)
+    if (pf_dump > 0 .and. outniter == 1 .and. lastiter .and. nproc == 0) then
+      allocate(dmp(3*nanals+1,pf_dump))
+      ndmp = 0
+      nsel = 0
+      dmpc: do nb=1,nbackgrounds
+        do nn=1,ncdim
+          nnn=index_pres(nn)
+          do i=1,numptsperproc(nproc+1)
+            if ( beta_x(i,nnn,nb) > taper_thresh .and. maxval(wo(1:nanals,i,nnn,nb)) > zero ) then
+              prior_ens = prior_chunk(1:nanals,i,nn,nb) + ensmean_chunk_prior_temp(i,nn,nb)
+              post_ens = anal_chunk(1:nanals,i,nn,nb) + ensmean_chunk(i,nn,nb)
+              if (all(prior_ens == prior_ens(1)) .or. all(post_ens == post_ens(1))) cycle
+              nsel = nsel + 1
+              if (mod(nsel,37) == 0) then
+                ndmp = ndmp + 1
+                dmp(1:nanals,ndmp) = prior_ens
+                dmp(nanals+1:2*nanals,ndmp) = post_ens
+                dmp(2*nanals+1:3*nanals,ndmp) = wo(1:nanals,i,nnn,nb)
+                dmp(3*nanals+1,ndmp) = beta_x(i,nnn,nb)
+                if (ndmp == pf_dump) exit dmpc
+              end if
+            end if
+          end do
+        end do
+      end do dmpc
+      write(919) int(ndmp,4)
+      write(919) dmp(:,1:ndmp)
+      close(919)
+      deallocate(dmp)
+    end if
+
     ! Additional corrections to state variables using KDDM
     if (pf_kddm > 0 .and. lastiter) then
 
