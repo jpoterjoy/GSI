@@ -279,6 +279,12 @@ integer(i_kind),public :: pf_beta_solver = 0
 ! pf_minw: 0 off (default), 1 temper each ob's likelihood so its smallest
 !   normalized weight is at least 1e-15/nanals (DART pf_regularization_minw)
 integer(i_kind),public :: pf_minw = 0
+! pf_resample: 0 deterministic systematic resampling sorted by hx (default),
+!   1 random systematic resampling, survivors keep their index, duplicates
+!   shuffled (DART pf_sample). pf_seed: offset of the random seed (seed =
+!   analysis time + task + 100*pf_seed, set once per run).
+integer(i_kind),public :: pf_resample = 0
+integer(i_kind),public :: pf_seed = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -321,7 +327,8 @@ namelist /ozobs_enkf/sattypes_oz
 
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
-                   pf_profile,pf_diag,pf_beta_solver,pf_minw
+                   pf_profile,pf_diag,pf_beta_solver,pf_minw,&
+                   pf_resample,pf_seed
 
 contains
 

@@ -76,6 +76,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
+                  datestring, pf_resample, pf_seed,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -87,12 +88,16 @@ use gridinfo, only: nlevs_pres, taper_vert
 use sorting, only: quicksort, isort
 use mpeu_util, only: getindex
 use pf_tools, only: dart_pf_regularization => pf_regularization, &
-                    dart_pf_regularization_minw => pf_regularization_minw
+                    dart_pf_regularization_minw => pf_regularization_minw, &
+                    dart_pf_sample => pf_sample, pf_seed_value
 
 implicit none
 
 private
 public :: pf_update
+
+! the resampling random sequence is seeded once per run (pf_resample = 1)
+logical, save :: pf_seeded = .false.
 
 contains
 
@@ -212,6 +217,13 @@ do np=1,numproc
     colpos(indxproc_obs(np,nobl)) = odispls(np) + nobl
   end do
 end do
+
+! Seed the random sequence of the resampling once per run (as DART
+! assim_tools_mod.pf.f90 1323-1334: time, task and pf_seed)
+if (pf_resample == 1 .and. .not. pf_seeded) then
+  call set_random_seed(pf_seed_value(datestring, pf_seed, nproc), nproc)
+  pf_seeded = .true.
+end if
 
 ! define a few frequently used parameters
 r_nanals=one/float(nanals)
@@ -457,7 +469,11 @@ temperingloop: do outniter=1,maxoutiter
             nloc = nloc + 1
             nob1 = indxob_chunk(nob)
             w2 = hw
-            call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+            if (pf_resample == 1) then
+              call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
+            else
+              call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+            end if
           end if
         end if
         hw = zero
