@@ -273,6 +273,9 @@ logical,public         :: pf_profile = .false.
 logical,public         :: pf_diag = .false.
 ! merge option of pf_tools pf_update_qm (namelist entry with pf_merge)
 integer(i_kind),public :: pf_qm_moments = 2
+! S2 options (DART LPF numerics, see pf_tools.f90); the defaults reproduce v1.
+! pf_beta_solver: 0 bisection (default), 1 safeguarded Newton (DART pf_regularization)
+integer(i_kind),public :: pf_beta_solver = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -315,7 +318,7 @@ namelist /ozobs_enkf/sattypes_oz
 
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
-                   pf_profile,pf_diag
+                   pf_profile,pf_diag,pf_beta_solver
 
 contains
 
