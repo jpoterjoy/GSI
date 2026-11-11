@@ -271,8 +271,6 @@ integer(i_kind),public :: max_iter = 1
 ! and PFDIAG lines (beta, untempered Neff, residuals)
 logical,public         :: pf_profile = .false.
 logical,public         :: pf_diag = .false.
-! merge option of pf_tools pf_update_qm (namelist entry with pf_merge)
-integer(i_kind),public :: pf_qm_moments = 2
 ! S2 options (DART LPF numerics, see pf_tools.f90); the defaults reproduce v1.
 ! pf_beta_solver: 0 bisection (default), 1 safeguarded Newton (DART pf_regularization)
 integer(i_kind),public :: pf_beta_solver = 0
@@ -294,6 +292,15 @@ integer(i_kind),public :: pf_sample_weights = 0
 !   skipped in a tempering iteration (default 0.99); >= 1 turns the skip off
 !   (DART never skips an ob's weights)
 real(r_single),public  :: pf_skip_neff = 0.99
+! pf_merge: how resampled and current particles are merged: 0 fit pf_nmoments
+!   moments, 1 rank quantile mapping (DART pf_update_qm). pf_nmoments: 2 mean
+!   and variance (default; with pf_merge = 0 the v1 algebra), 3 adds skewness,
+!   4 adds kurtosis (Cornish-Fisher with reliability shrinkage, DART pf_update).
+!   pf_qm_moments (pf_merge = 1): 2 shift and scale to the posterior mean and
+!   variance (default), 1 shift to the mean, 0 as mapped.
+integer(i_kind),public :: pf_merge = 0
+integer(i_kind),public :: pf_nmoments = 2
+integer(i_kind),public :: pf_qm_moments = 2
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -337,7 +344,8 @@ namelist /ozobs_enkf/sattypes_oz
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
-                   pf_resample,pf_seed,pf_sample_weights,pf_skip_neff
+                   pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
+                   pf_merge,pf_nmoments,pf_qm_moments
 
 contains
 
