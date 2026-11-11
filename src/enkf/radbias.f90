@@ -34,6 +34,7 @@ module radbias
 !
 ! program history log:
 !   2009-02-23  Initial version.
+!   2025-06-18  Poterjoy - apply ensemble of predictors for LPF  
 !
 ! attributes:
 !   language: f95
@@ -48,9 +49,9 @@ use radinfo, only: &
 npred,predx,nusis,nuchan,jpch_rad,adp_anglebc,varA,ostats,inew_rad,newpc4pred
 use enkf_obsmod, only:  ensmean_ob, ensmean_obnobc, biaspreds, nobs_conv, nobs_oz,&
                         nobs_sat,  indxsat , deltapredx, oberrvarmean, numobspersat, &
-                        obfit_post, oberrvar
-use params, only : biasvar, numiter
-use loadbal, only: nobs_max
+                        obfit_post, oberrvar, biaspreds_ens
+use params, only : biasvar, numiter, pf_flag, nanals
+use loadbal, only: nobs_max, anal_obchunk_prior, iprocob, indxob_chunk
 use constants, only: zero,two,r10
 implicit none
 
@@ -63,7 +64,7 @@ subroutine apply_biascorr()
   ! apply bias correction to ob priors using latest estimate
   ! of bias coefficients (first-guess plus increment given by
   ! deltapredx).
-  integer nn,np,nob
+  integer nn,np,nob,npob,nob1
   nn  = 0
   do nob=nobs_conv+nobs_oz+1,nobs_conv+nobs_oz+nobs_sat
     nn = nn + 1
@@ -77,8 +78,19 @@ subroutine apply_biascorr()
     endif
     ! adaptive (air-mass) corrections.
     do np=1,npred
-       ensmean_ob(nob) = ensmean_ob(nob) + &
-       biaspreds(np,nn)*(predx(np,indxsat(nn))+deltapredx(np,indxsat(nn)))
+       if (pf_flag) then
+          ! JPOTERJOY
+          ! BC gets applied to member perturbations rather than mean
+          npob = iprocob(nob)
+          if (nproc == npob) then
+             nob1 = indxob_chunk(nob)
+             anal_obchunk_prior(1:nanals,nob1) = anal_obchunk_prior(1:nanals,nob1) + &
+               biaspreds_ens(1:nanals,np,nn)*(predx(np,indxsat(nn))+deltapredx(np,indxsat(nn)))             
+          end if
+       else
+          ensmean_ob(nob) = ensmean_ob(nob) + &
+               biaspreds(np,nn)*(predx(np,indxsat(nn))+deltapredx(np,indxsat(nn)))
+       end if
     enddo
   enddo  
 end subroutine apply_biascorr

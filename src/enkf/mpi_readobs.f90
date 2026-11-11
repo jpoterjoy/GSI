@@ -26,6 +26,7 @@ module mpi_readobs
 !   2009-02-23  Initial version.
 !   2016-11-29  shlyaeva: Added the option of writing out ensemble spread in
 !               diag files
+!   2025-06-18  Poterjoy - read ensemble of predictors for LPF  
 !
 ! attributes:
 !   language: f95
@@ -59,7 +60,7 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
                       oberr, oblon, oblat, obpress, &
                       obtime, oberrorig, obcode, obtype, &
                       biaspreds, diagused,  anal_ob, anal_ob_modens, anal_ob_cp, anal_ob_modens_cp, &
-                      shm_win, shm_win2, indxsat, nanals, neigv)
+                      shm_win, shm_win2, indxsat, nanals, neigv,biaspreds_ens)
     character*500, intent(in) :: obspath
     character*10, intent(in) :: datestring
     character(len=10) :: id,id2
@@ -72,6 +73,7 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
     type(c_ptr) anal_ob_cp, anal_ob_modens_cp
     integer shm_win, shm_win2
     real(r_single), allocatable, dimension(:,:) :: biaspreds
+    real(r_single), allocatable, dimension(:,:,:) :: biaspreds_ens
     real(r_single), allocatable, dimension(:)   :: mem_ob 
     real(r_single), allocatable, dimension(:,:) :: mem_ob_modens
     real(r_single) :: analsi,analsim1
@@ -89,8 +91,11 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
 ! get total number of conventional and sat obs for ensmean.
     id = 'ensmean'
     if(nproc == 0)call get_num_convobs(obspath,datestring,nobs_conv,nobs_convdiag,id)
+
     if(nproc == iozproc)call get_num_ozobs(obspath,datestring,nobs_oz,nobs_ozdiag,id)
+
     if(nproc == isatproc)call get_num_satobs(obspath,datestring,nobs_sat,nobs_satdiag,id)
+
     call mpi_bcast(nobs_conv,1,mpi_integer,0,mpi_comm_world,ierr)
     call mpi_bcast(nobs_convdiag,1,mpi_integer,0,mpi_comm_world,ierr)
     call mpi_bcast(nobs_oz,1,mpi_integer,iozproc,mpi_comm_world,ierr)
@@ -114,6 +119,8 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
        oblat(nobs_tot),obpress(nobs_tot),obtime(nobs_tot),oberrorig(nobs_tot),obcode(nobs_tot),&
        obtype(nobs_tot),ensmean_ob(nobs_tot),ensmean_obbc(nobs_tot),&
        biaspreds(npred+1, nobs_sat),indxsat(nobs_sat), diagused(nobs_totdiag))
+       ! JPOTERJOY
+!       allocate(biaspreds_ens(nanals,npred+1, nobs_sat))
     else
 ! stop if no obs found (must be an error somewhere).
        print *,'no obs found!'
@@ -164,6 +171,9 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
         nens1 = nanals+1; nens2 = nanals+1
     endif
 
+    ! JPOTERJOY: initialize with zeros
+!    biaspreds_ens = 0.
+    
     nmem = 0
     do nanal=nens1,nens2 ! loop over ens members on this task
     nmem = nmem + 1 ! nmem only used if lobsdiag_forenkf=T
@@ -210,6 +220,7 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
         id,nanal,nmem)
     end if
     if (nobs_sat > 0) then
+
       biaspreds = 0. ! initialize bias predictor array to zero.
 ! last nobs_sat are satellite radiance obs.
       call get_satobs_data(obspath, datestring, nobs_sat, nobs_satdiag, &
@@ -231,7 +242,12 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
         id,nanal,nmem)
     end if ! read obs.
 
-!   populate obs prior ensemble shared array pointer on each io task.
+    ! JPOTERJOY: store ensemble of bias predictors
+!    if (nanal <= nanals) then
+!       biaspreds_ens(nanal,:,:) = biaspreds(:,:)
+!    end if
+
+    ! Populate obs prior ensemble shared array pointer on each io task.
     if (nproc <= ntasks_io-1) then
        anal_ob(nmem+nproc*nanals_per_iotask,:) = mem_ob(:)
        if (neigv > 0) then
@@ -243,7 +259,10 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
     enddo ! nanal loop (loop over ens members on each task)
     ! need this to prevent race condition on shared memory window
     call mpi_barrier(mpi_comm_world,ierr) 
-   
+
+    ! JPOTERJOY: accumulate bias predictors across tasks
+!    call mpi_allreduce(mpi_in_place,biaspreds_ens,nanals*(npred+1)*nobs_sat,mpi_real4,mpi_sum,mpi_comm_world,ierr)
+
 ! obs prior ensemble now defined on root task, bcast to other tasks.
     if (nproc == 0) print *,'broadcast ob prior ensemble'
     if (nproc == 0) t1 = mpi_wtime()
