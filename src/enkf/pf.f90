@@ -123,6 +123,14 @@ integer(i_kind) np, nobl
 integer(i_kind), allocatable, dimension(:) :: colpos, iskip_loc, iskip_g
 integer, allocatable, dimension(:) :: ocounts, odispls, wcounts, wdispls
 real(r_single), allocatable, dimension(:,:) :: hwop_loc
+! Batched resampling indices: owners draw all index sets of the update pass
+! (in obs-loop order) before the pass, then one exchange. rflag(nobx) = 1 if the
+! batch ending at loop position nobx is resampled; its index set is column
+! rdispls(np)+k of idx_all for the k-th resampled batch owned by task np-1.
+integer(i_kind) nloc
+integer(i_kind), allocatable, dimension(:) :: rflag
+integer(i_kind), allocatable, dimension(:,:) :: idx_loc, idx_all
+integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 ! kd-tree search results
 type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
 integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
@@ -176,6 +184,8 @@ allocate(res_x(npts_max,nlevs_pres,nbackgrounds))
 allocate(colpos(nobstot),iskip_g(nobstot))
 allocate(hwop_loc(nanals,max(1,numobsperproc(nproc+1))),iskip_loc(max(1,numobsperproc(nproc+1))))
 allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
+allocate(rflag(nobstot),idx_loc(nanals,max(1,numobsperproc(nproc+1))))
+allocate(rcounts(numproc),rdispls(numproc),rused(numproc),icounts(numproc),idispls(numproc))
 do np=1,numproc
   ocounts(np) = numobsperproc(np)
   if (np == 1) then
@@ -383,7 +393,58 @@ temperingloop: do outniter=1,maxoutiter
     hwo = zero
     wo = zero
     hw = zero
-    
+
+    ! Resampling indices for the update pass. The batches and their sampling
+    ! weights (w2 = hw, the accumulated likelihood of the batch) depend only on
+    ! hwop, iskip and the order, and the owner samples from its fixed prior
+    ! anal_obchunk_prior, so all index sets can be drawn before the pass. This
+    ! loop repeats the batching of obsloop below statement for statement.
+    if (niter == 2) then
+      rflag = 0
+      rcounts = 0
+      nloc = 0
+      prepass: do nobx=1,nobstot
+        nob = indxassim(nobx)
+        if ( iskip(nob) == 1 ) cycle prepass
+        if (nobx < nobstot) then
+          rnear = sum( (obloc(:,nob) - obloc(:,indxassim(nobx+1)))**2, 1)
+        else
+          rnear = 9999_r_single
+        end if
+        hw = hw + hwop(1:nanals,colpos(nob))
+        hw = hw - minval(hw)
+        if ( rnear .lt. taper_thresh ) cycle prepass
+        hw = exp(-hw)
+        hw = hw / sum(hw)
+        if (one < 0.99_r_single*nanals*sum(hw*hw) ) then
+          npob = iprocob(nob)
+          rflag(nobx) = 1
+          rcounts(npob+1) = rcounts(npob+1) + 1
+          if (nproc == npob) then
+            nloc = nloc + 1
+            nob1 = indxob_chunk(nob)
+            w2 = hw
+            call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+          end if
+        end if
+        hw = zero
+      end do prepass
+      hw = zero
+      do np=1,numproc
+        if (np == 1) then
+          rdispls(np) = 0
+        else
+          rdispls(np) = rdispls(np-1) + rcounts(np-1)
+        end if
+        icounts(np) = rcounts(np)*nanals
+        idispls(np) = rdispls(np)*nanals
+      end do
+      allocate(idx_all(nanals,max(1,rdispls(numproc)+rcounts(numproc))))
+      call mpi_allgatherv(idx_loc,icounts(nproc+1),mpi_integer, &
+                          idx_all,icounts,idispls,mpi_integer,mpi_comm_world,ierr)
+      rused = 0
+    end if
+
     ! Loop over obs that have not been rejected or skipped
     obsloop: do nobx=1,nobstot
 
@@ -434,19 +495,12 @@ temperingloop: do outniter=1,maxoutiter
         hw = exp(-hw)         
         hw = hw / sum(hw)
         wt = float(nanals)*hw - one
-        if (niter > 1) then
-          if (one < 0.99_r_single*nanals*sum(hw*hw) ) then
-             if (nproc == npob) then
-                nob1 = indxob_chunk(nob)
-            ! TEMP
-!              w2 = hwo(1:nanals,nob1)*beta_y(nob1) - log(hw*nanals)
-!              call pf_regularization_minw(real(w2), woepsilon, nanals, ws)
-!              w2 = exp(-w2*ws)
-!              w2 = w2 / sum(w2)
-              w2 = hw
-              call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, indx)
-            end if
-            call mpi_bcast(indx,nanals,mpi_integer,npob,mpi_comm_world,ierr)
+        ! Resampling indices (only used in the update pass, niter == 2),
+        ! drawn by the owner before the pass (see prepass)
+        if (niter == 2) then
+          if (rflag(nobx) == 1) then
+            rused(npob+1) = rused(npob+1) + 1
+            indx = idx_all(1:nanals,rdispls(npob+1)+rused(npob+1))
           else
             do nn = 1, nanals
               indx(nn) = nn
@@ -736,6 +790,8 @@ temperingloop: do outniter=1,maxoutiter
 !end if
  
     end do obsloop ! loop over obs to assimilate
+
+    if (allocated(idx_all)) deallocate(idx_all)
 
     if (niter == 1) then
 
@@ -1062,6 +1118,7 @@ deallocate(wo)
 deallocate(hwo)
 deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
+deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls)
 
 ! these allocated in loadbal, no longer needed
 if (min_res == 0.0) then
