@@ -271,6 +271,8 @@ integer(i_kind),public :: max_iter = 1
 ! and PFDIAG lines (beta, untempered Neff, residuals)
 logical,public         :: pf_profile = .false.
 logical,public         :: pf_diag = .false.
+! merge option of pf_tools pf_update_qm (namelist entry with pf_merge)
+integer(i_kind),public :: pf_qm_moments = 2
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
