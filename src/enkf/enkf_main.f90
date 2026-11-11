@@ -77,7 +77,7 @@ program enkf_main
  use params, only : read_namelist,cleanup_namelist,letkf_flag,readin_localization,lupd_satbiasc,&
                     numiter, nanals, lupd_obspace_serial, write_spread_diag,   &
                     lobsdiag_forenkf, netcdf_diag, efsoi_cycling, ntasks_io, &
-                    pf_flag, min_res, nbackgrounds, nanals
+                    pf_flag, min_res
  ! mpi functions and variables.
  use mpisetup, only:  mpi_initialize, mpi_initialize_io, mpi_cleanup, nproc, &
                        mpi_wtime
@@ -88,14 +88,14 @@ program enkf_main
  use innovstats, only: print_innovstats
  ! model control vector 
  use controlvec, only: read_control, write_control, controlvec_cleanup, &
-                     init_controlvec, ncdim
+                     init_controlvec
  ! model state vector
  use statevec, only: read_state, statevec_cleanup, init_statevec
  ! EnKF linhx observer
  use observer_enkf, only: init_observer_enkf, destroy_observer_enkf
  ! load balancing
  use loadbal, only: load_balance, loadbal_cleanup, scatter_chunks, gather_chunks, &
-         ensmean_chunk, anal_chunk, ensmean_chunk_prior, anal_chunk_prior, npts_max      
+         ensmean_chunk, anal_chunk, ensmean_chunk_prior, anal_chunk_prior
  ! enkf update
  use enkf, only: enkf_update
  ! letkf update
@@ -119,11 +119,10 @@ program enkf_main
  real(r_double) t1,t2
  logical no_inflate_flag
 
- ! new arrays needed for local PF
+ ! copies of the prior chunks for the hybrid LPF-EnKF update (min_res > 0);
+ ! allocated after load_balance/scatter_chunks, when the chunk sizes are known
  real(r_single), allocatable, dimension(:,:,:) :: ensmean_chunk_temp
  real(r_single), allocatable, dimension(:,:,:,:) :: anal_chunk_temp
- allocate(anal_chunk_temp(nanals,npts_max,ncdim,nbackgrounds))
- allocate(ensmean_chunk_temp(npts_max,ncdim,nbackgrounds))
 
  ! initialize MPI.
  call mpi_initialize()
@@ -230,8 +229,8 @@ program enkf_main
      oberrvar = oberrvar / min_res
      
      ! Input for posterior inflation is prior following PF step
-     ensmean_chunk_temp = ensmean_chunk_prior
-     anal_chunk_temp  = anal_chunk_prior
+     allocate(ensmean_chunk_temp, source=ensmean_chunk_prior)
+     allocate(anal_chunk_temp, source=anal_chunk_prior)
      ensmean_chunk_prior = ensmean_chunk
      anal_chunk_prior = anal_chunk
 
@@ -281,6 +280,7 @@ program enkf_main
    if (pf_flag) then
      ensmean_chunk_prior = ensmean_chunk_temp
      anal_chunk_prior= anal_chunk_temp
+     deallocate(ensmean_chunk_temp, anal_chunk_temp)
    end if
 
  end if
