@@ -77,7 +77,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
-                  pf_merge, pf_nmoments,&
+                  pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -91,7 +91,8 @@ use mpeu_util, only: getindex
 use pf_tools, only: dart_pf_regularization => pf_regularization, &
                     dart_pf_regularization_minw => pf_regularization_minw, &
                     dart_pf_sample => pf_sample, pf_seed_value, &
-                    dart_pf_update => pf_update, dart_pf_update_qm => pf_update_qm, index_sort
+                    dart_pf_update => pf_update, dart_pf_update_qm => pf_update_qm, index_sort, &
+                    dart_pf_kddm_update => pf_kddm_update
 
 implicit none
 
@@ -1218,7 +1219,7 @@ temperingloop: do outniter=1,maxoutiter
       endif
 
       ! Loop through everything in obs array
-!$omp parallel do schedule(dynamic,1) private(nob1,prior_ens,post_ens,w2,ws)
+!$omp parallel do schedule(dynamic,1) private(nob1,prior_ens,post_ens,w2,ws,incr8)
       obs_kddm: do nob1=1,numobsperproc(nproc+1)
 
         ws = beta_y(nob1)
@@ -1232,8 +1233,20 @@ temperingloop: do outniter=1,maxoutiter
 
         if (any(w2 /= w2(1))) then
 
+          ! DART trigger: only where the posterior leaves the prior range
+          if (pf_kddm_all == 0) then
+            if ( .not. ( maxval(post_ens) > maxval(prior_ens) .or. &
+                         minval(post_ens) < minval(prior_ens) ) ) cycle obs_kddm
+          end if
+
 !          call pf_kddm_update(post_ens,prior_ens,w2,nanals,pf_bwnorm)
-          call pf_kddm_update2(post_ens,prior_ens,w2)
+          if (pf_kddm == 1 .and. pf_kddm_dart == 0) then
+            call pf_kddm_update2(post_ens,prior_ens,w2)
+          else
+            call dart_pf_kddm_update(real(post_ens,r_double), real(prior_ens,r_double), w2, nanals, &
+                                     pf_kddm, real(pf_bwnorm,r_double), incr8)
+            post_ens = real(real(post_ens,r_double) + incr8, r_single)
+          end if
            
           if (any(post_ens /= post_ens(1))) then
             ensmean_obchunk(nob1) = sum(post_ens)*r_nanals
@@ -1246,7 +1259,7 @@ temperingloop: do outniter=1,maxoutiter
 !$omp end parallel do
   
       ! Loop through everything in state array
-!$omp parallel do schedule(dynamic,1) private(i,nn,nnn,n,nb,prior_ens,post_ens,w2,em,ws)
+!$omp parallel do schedule(dynamic,1) private(i,nn,nnn,n,nb,prior_ens,post_ens,w2,em,ws,incr8)
       do i=1,npts_max
         do nb=1,nbackgrounds        
           state_kddm: do nn=1,ncdim
@@ -1265,8 +1278,20 @@ temperingloop: do outniter=1,maxoutiter
 
             if (any(w2 /= w2(1))) then
 
+              ! DART trigger: only where the posterior leaves the prior range
+              if (pf_kddm_all == 0) then
+                if ( .not. ( maxval(post_ens) > maxval(prior_ens) .or. &
+                             minval(post_ens) < minval(prior_ens) ) ) cycle state_kddm
+              end if
+
 !              call pf_kddm_update(post_ens,prior_ens,w2,nanals,pf_bwnorm)
-              call pf_kddm_update2(post_ens,prior_ens,w2)
+              if (pf_kddm == 1 .and. pf_kddm_dart == 0) then
+                call pf_kddm_update2(post_ens,prior_ens,w2)
+              else
+                call dart_pf_kddm_update(real(post_ens,r_double), real(prior_ens,r_double), w2, nanals, &
+                                         pf_kddm, real(pf_bwnorm,r_double), incr8)
+                post_ens = real(real(post_ens,r_double) + incr8, r_single)
+              end if
               
               if (any(post_ens /= post_ens(1))) then
                 em = sum(post_ens) * r_nanals
