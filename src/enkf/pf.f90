@@ -77,6 +77,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
+                  pf_merge, pf_nmoments,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -89,7 +90,8 @@ use sorting, only: quicksort, isort
 use mpeu_util, only: getindex
 use pf_tools, only: dart_pf_regularization => pf_regularization, &
                     dart_pf_regularization_minw => pf_regularization_minw, &
-                    dart_pf_sample => pf_sample, pf_seed_value
+                    dart_pf_sample => pf_sample, pf_seed_value, &
+                    dart_pf_update => pf_update, dart_pf_update_qm => pf_update_qm, index_sort
 
 implicit none
 
@@ -163,6 +165,9 @@ character(255) :: msgstring
 real(r_single) :: ens_var, ens_mean, em, ev
 real(r_double) :: hw(nanals), w2(nanals), wt(nanals)
 real(r_double) :: bd
+! merges with the DART routines (pf_merge = 1 or pf_nmoments /= 2), in double
+real(r_double) :: xo8(nanals), ens8(nanals), es8(nanals), incr8(nanals), m8, v8
+integer :: io(nanals)
 real(r_single) :: wn(nanals), ws, taper_coeff, taper_thresh
 real(r_single) :: d(nanals), rnear
 real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals)
@@ -778,7 +783,7 @@ temperingloop: do outniter=1,maxoutiter
       ! Model space update. Called for regularization on first iteration and state update on second iteration.
       if (nf2 > 0) then
 
-!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive)
+!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive,xo8,ens8,es8,incr8,m8,v8,io)
          do ii=1,nf2 ! loop over nearby horiz grid points
           do nb=1,nbackgrounds ! loop over background time levels
             !taper_disgrd is horizontal localization and taper(obt*obtimelinv) is time localization
@@ -832,6 +837,28 @@ temperingloop: do outniter=1,maxoutiter
                   w2 = exp(-wo(1:nanals,i,nnn,nb)*ws)
                   w2 = w2 / sum(w2)
 
+                  if (pf_merge /= 0 .or. pf_nmoments /= 2) then
+                    ! DART merge (pf_tools pf_update or pf_update_qm), in double
+                    xo8 = real(prior_ens,r_double)
+                    m8 = sum(w2*xo8)
+                    v8 = sum( w2*(xo8 - m8)**2 ) / (1.0_r_double - sum(w2*w2))
+                    ens8 = real(post_ens,r_double)
+                    es8 = xo8(indx)
+                    if (pf_merge == 1) then
+                      call index_sort(xo8, io, nanals)
+                      call dart_pf_update_qm(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
+                                             es8, xo8, w2, io)
+                    else
+                      call dart_pf_update(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
+                                          es8, xo8, w2, pf_nmoments)
+                    end if
+                    ens8 = ens8 + incr8
+                    m8 = sum(ens8)/real(nanals,r_double)
+                    ensmean_chunk(i,nn,nb) = real(m8,r_single)
+                    anal_chunk(1:nanals,i,nn,nb) = real(ens8 - m8,r_single)
+                    cycle state_update
+                  end if
+
                   ! Calculate posterior mean
                   ens_mean = sum(w2*prior_ens)
                   ensmean_chunk(i,nn,nb) = ens_mean
@@ -867,7 +894,7 @@ temperingloop: do outniter=1,maxoutiter
 
       ! Obs-space update performed on each iteration
       if (nf > 0) then
-         !$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws)
+         !$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,xo8,ens8,es8,incr8,m8,v8,io)
         obs_update: do nob1=1,nf
 
           nob2 = sresults2(nob1)%idx
@@ -917,6 +944,28 @@ temperingloop: do outniter=1,maxoutiter
 !  w2 = w2 / sum(w2)
 !  beta_y(nob2) = ws
 !end if                
+
+                  if (pf_merge /= 0 .or. pf_nmoments /= 2) then
+                    ! DART merge (pf_tools pf_update or pf_update_qm), in double
+                    xo8 = real(prior_ens,r_double)
+                    m8 = sum(w2*xo8)
+                    v8 = sum( w2*(xo8 - m8)**2 ) / (1.0_r_double - sum(w2*w2))
+                    ens8 = real(post_ens,r_double)
+                    es8 = xo8(indx)
+                    if (pf_merge == 1) then
+                      call index_sort(xo8, io, nanals)
+                      call dart_pf_update_qm(ens8, m8, v8, incr8, nanals, real(taper_coeff*ws,r_double), &
+                                             es8, xo8, w2, io)
+                    else
+                      call dart_pf_update(ens8, m8, v8, incr8, nanals, real(taper_coeff*ws,r_double), &
+                                          es8, xo8, w2, pf_nmoments)
+                    end if
+                    ens8 = ens8 + incr8
+                    m8 = sum(ens8)/real(nanals,r_double)
+                    ensmean_obchunk(nob2) = real(m8,r_single)
+                    anal_obchunk(1:nanals,nob2) = real(ens8 - m8,r_single)
+                    cycle obs_update
+                  end if
 
                   ! Calculate posterior mean
                   ens_mean = sum(w2*prior_ens)
