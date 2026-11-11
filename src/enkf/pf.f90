@@ -80,13 +80,14 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
                   iseed_perturbed_obs, frac_neff, pf_alpha, pf_kddm, pf_bwnorm, &
-                  min_res, max_iter, taperanalperts, pf_beta_solver
+                  min_res, max_iter, taperanalperts, pf_beta_solver, pf_minw
 use radinfo, only: npred,nusis,nuchan,jpch_rad,predx
 use radbias, only: apply_biascorr, update_biascorr
 use gridinfo, only: nlevs_pres, taper_vert
 use sorting, only: quicksort, isort
 use mpeu_util, only: getindex
-use pf_tools, only: dart_pf_regularization => pf_regularization
+use pf_tools, only: dart_pf_regularization => pf_regularization, &
+                    dart_pf_regularization_minw => pf_regularization_minw
 
 implicit none
 
@@ -341,7 +342,14 @@ temperingloop: do outniter=1,maxoutiter
     d = ( ob(nob) - ( anal_obchunk_prior(1:nanals,nob1) + ensmean_obchunk_prior(nob1)) )
     d = d*d*oberrvaruse(nob)
     d = d - minval(d)
-    hw = exp(-d)
+    if (pf_minw == 1) then
+      ! Temper the likelihood so its smallest normalized weight is at least
+      ! 1e-15/nanals (DART assim_tools_mod.pf.f90 967)
+      call dart_pf_regularization_minw(real(d,r_double), 1.0e-15_r_double/nanals, nanals, bd)
+      hw = exp(-real(d,r_double)*bd)
+    else
+      hw = exp(-d)
+    end if
     hw = hw / sum(hw)
     d = -log(hw)
     hwop_loc(1:nanals,nob1) = d
