@@ -544,8 +544,9 @@ subroutine get_convobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag,   &
   hx = zero
 
   obtypeloop: do itype=1, nobtype
-
+     
      obtype = obtypes(itype)
+
      peloop: do ipe=0,npefiles
 
         write(pe_name,'(i4.4)') ipe
@@ -584,7 +585,7 @@ subroutine get_convobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag,   &
         call nc_diag_read_get_var(iunit, 'Errinv_Input', Errinv_Input)
         call nc_diag_read_get_var(iunit, 'Errinv_Final', Errinv_Final)
         call nc_diag_read_get_var(iunit, 'Observation_Type', Observation_Type)
-
+       
         if (obtype == ' uv') then
            call nc_diag_read_get_var(iunit, 'u_Observation', Observation)
            call nc_diag_read_get_var(iunit, 'u_Obs_Minus_Forecast_adjusted', Obs_Minus_Forecast_adjusted)
@@ -632,8 +633,9 @@ subroutine get_convobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag,   &
 
 
         call nc_diag_read_close(obsfile)
-
+       
         if(twofiles) then
+
            if (npefiles .eq. 0) then
              ! read diag file (concatenated pe* files)
              obsfile2 = trim(adjustl(obspath))//"diag_conv_"//trim(adjustl(obtype))//"_ges."//datestring//'_'//trim(adjustl(id2))//'.nc4'
@@ -662,6 +664,7 @@ subroutine get_convobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag,   &
               call nc_diag_read_get_var(iunit2, 'Obs_Minus_Forecast_unadjusted', Obs_Minus_Forecast_unadjusted2)
            endif
            call nc_diag_read_close(obsfile2)
+
         endif
 
         errorlimit2=errorlimit2_obs

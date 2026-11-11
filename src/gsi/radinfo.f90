@@ -287,7 +287,6 @@ contains
     use constants, only: one_tenth, one, r0_01, zero
 
     implicit none
-
     biaspredvar = one_tenth ! berror var for radiance bias coeffs
     jpch_rad = 0            ! total number of channels over all instruments & satellites
     retrieval = .false.     ! .true. = apply physical SST retrieval with AVHRR data

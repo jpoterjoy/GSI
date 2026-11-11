@@ -135,6 +135,7 @@ integer(i_kind), allocatable, dimension(:)         :: diagused
 ! posterior stats computed in enkf_update
 real(r_single), public, allocatable, dimension(:) :: obfit_post, obsprd_post
 real(r_single), public, allocatable, dimension(:,:) :: biaspreds
+real(r_single), public, allocatable, dimension(:,:,:) :: biaspreds_ens
 real(r_kind), public, allocatable, dimension(:,:) :: deltapredx
 ! arrays passed to kdtree2 routines must be single.
 real(r_single), public, allocatable, dimension(:,:) :: obloc
@@ -202,7 +203,7 @@ call mpi_getobs(datapath, datestring, nobs_conv, nobs_oz, nobs_sat, nobstot,  &
                 oberrvar, obloclon, obloclat, obpress,                        &
                 obtime, oberrvar_orig, stattype, obtype, biaspreds, diagused, &
                 anal_ob,anal_ob_modens,anal_ob_cp,anal_ob_modens_cp,          &
-                shm_win,shm_win2, indxsat, nanals, neigv)
+                shm_win,shm_win2, indxsat, nanals, neigv, biaspreds_ens)
 
 tdiff = mpi_wtime()-t1
 call mpi_reduce(tdiff,tdiffmax,1,mpi_real4,mpi_max,0,mpi_comm_world,ierr)
@@ -482,6 +483,7 @@ if (allocated(oblnp)) deallocate(oblnp)
 if (allocated(numobspersat)) deallocate(numobspersat)
 if (allocated(obloc)) deallocate(obloc)
 if (allocated(biaspreds)) deallocate(biaspreds)
+if (allocated(biaspreds_ens)) deallocate(biaspreds_ens)
 if (allocated(deltapredx)) deallocate(deltapredx)
 if (allocated(indxsat)) deallocate(indxsat)
 if (allocated(obtype)) deallocate(obtype)

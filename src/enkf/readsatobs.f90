@@ -24,6 +24,7 @@ module readsatobs
 !   2016-11-29 shlyaeva - updated read routine to calculate linearized H(x)
 !                         added write_ozvobs_data to output ensemble spread
 !   2017-12-13  shlyaeva - added netcdf diag read/write capability
+!   2025-06-18  Poterjoy - read ensemble of predictors for LPF  
 !
 ! attributes:
 !   language: f95
@@ -35,7 +36,7 @@ use read_diag, only: diag_data_fix_list,diag_header_fix_list,diag_header_chan_li
     diag_data_chan_list,diag_data_extra_list,read_radiag_data,read_radiag_header, &
     diag_data_name_list, open_radiag, close_radiag
 use params, only: nsats_rad, dsis, sattypes_rad, npefiles, netcdf_diag, &
-                  lupd_satbiasc, use_correlated_oberrs, modelspace_vloc
+                  lupd_satbiasc, use_correlated_oberrs, modelspace_vloc, pf_flag
 
 implicit none
 
@@ -130,6 +131,7 @@ subroutine get_num_satobs_bin(obspath,datestring,num_obs_tot,num_obs_totdiag,id)
 
            inquire(file=obsfile,exist=fexist)
            if (.not.fexist) cycle peloop
+
            nkeep = 0
            call open_radiag(obsfile,iunit,istatus)
 
@@ -141,6 +143,7 @@ subroutine get_num_satobs_bin(obspath,datestring,num_obs_tot,num_obs_totdiag,id)
 
            do
               call read_radiag_data(iunit,header_fix0,lretrieval,data_fix0,data_chan0,data_extra0,iflag)
+
               if( iflag /= 0 )exit
               chan: do n=1,header_fix0%nchan
                 num_obs_totdiag = num_obs_totdiag + 1
@@ -233,21 +236,20 @@ subroutine get_num_satobs_nc(obspath,datestring,num_obs_tot,num_obs_totdiag,id)
                trim(adjustl(obspath))//'gsitmp_'//trim(adjustl(id))//'/pe'//pe_name//'.'//trim(sattypes_rad(nsat))//'_01'//".nc4"
            endif
 
-
            inquire(file=obsfile,exist=fexist)
            if (.not.fexist) cycle peloop
 
            nkeep = 0
-
+           
            call nc_diag_read_init(obsfile, iunit)
 
            nobs = nc_diag_read_get_dim(iunit,'nobs')
-
+           
            if (nobs <= 0) then
               call nc_diag_read_close(obsfile)
               cycle peloop
            endif
-
+           
            nchans = nc_diag_read_get_dim(iunit,'nchans')
            allocate(Satinfo_Chan(nchans), Use_Flag(nchans), Pressure(nobs), QC_Flag(nobs),     &
                     Inv_Error(nobs), Observation(nobs), chind(nobs))
@@ -258,10 +260,10 @@ subroutine get_num_satobs_nc(obspath,datestring,num_obs_tot,num_obs_totdiag,id)
            call nc_diag_read_get_var(iunit, 'Press_Max_Weight_Function', Pressure)
            call nc_diag_read_get_var(iunit, 'QC_Flag', QC_Flag)
            call nc_diag_read_get_var(iunit, 'Inverse_Observation_Error', Inv_Error)
+
            call nc_diag_read_get_var(iunit, 'Observation', Observation)
 
            call nc_diag_read_close(obsfile)
-
 
            do i = 1, nobs
               num_obs_totdiag = num_obs_totdiag + 1
@@ -461,7 +463,7 @@ subroutine get_satobs_data_bin(obspath, datestring, nobs_max, nobs_maxdiag, hx_m
           obsfile2 =&
           trim(adjustl(obspath))//'gsitmp_'//trim(adjustl(id2))//'/pe'//pe_name//'.'//trim(sattypes_rad(nsat))//'_01'
        endif
-
+      
        call open_radiag(obsfile2, iunit2,istatus)
 
        if (init_pass2) then
@@ -477,6 +479,7 @@ subroutine get_satobs_data_bin(obspath, datestring, nobs_max, nobs_maxdiag, hx_m
       if( iflag /= 0 ) then
        exit
       end if
+
       if(twofiles)then
          call read_radiag_data(iunit2,header_fix2,lretrieval,data_fix2,data_chan2,data_extra2,iflag2 )
          if( header_fix%nchan /= header_fix2%nchan .or. abs(data_fix%lat-data_fix2%lat) .gt. 1.e-5 .or.  &
@@ -518,8 +521,14 @@ subroutine get_satobs_data_bin(obspath, datestring, nobs_max, nobs_maxdiag, hx_m
          x_lat(nob) = data_fix%lat
          x_time(nob) = data_fix%obstime
          x_obs(nob) = data_chan(n)%tbobs 
-         ! bias corrected Hx
-         hx_mean(nob) = x_obs(nob) - data_chan(n)%omgbc 
+
+         ! JPOTERJOY: BC is applied to perturbation states instead
+         if (pf_flag .and. lupd_satbiasc) then
+            hx_mean(nob) = x_obs(nob) - data_chan(n)%omgnbc
+         else
+            ! bias corrected Hx
+            hx_mean(nob) = x_obs(nob) - data_chan(n)%omgbc
+         end if
          ! un-bias corrected Hx
          hx_mean_nobc(nob) = x_obs(nob) - data_chan(n)%omgnbc
 
@@ -730,6 +739,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
   nprof = 0
 
   do nsat=1,nsats_rad
+
      jpchstart=0
      do i=1,jpch_rad
        write(sat_type,'(a20)') adjustl(dsis(nsat))
@@ -781,6 +791,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
      allocate(Pressure(nobs), QC_Flag(nobs), Inv_Error(nobs), Latitude(nobs), &
               Longitude(nobs), Time(nobs), Observation(nobs), chind(nobs),    &
               Obs_Minus_Forecast_unadjusted(nobs), Obs_Minus_Forecast_adjusted(nobs))
+
      call nc_diag_read_get_var(iunit, 'satinfo_chan', Satinfo_Chan)
      call nc_diag_read_get_var(iunit, 'use_flag', Use_Flag)
      call nc_diag_read_get_var(iunit, 'error_variance', error_variance)
@@ -796,6 +807,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
      call nc_diag_read_get_var(iunit, 'Observation', Observation)
      call nc_diag_read_get_var(iunit, 'Obs_Minus_Forecast_unadjusted', Obs_Minus_Forecast_unadjusted)
      call nc_diag_read_get_var(iunit, 'Obs_Minus_Forecast_adjusted', Obs_Minus_Forecast_adjusted)
+    
      if (use_correlated_oberrs) then
         call nc_diag_read_get_var(iunit, 'Observation_scaled', Observation_scaled)
         call nc_diag_read_get_var(iunit, 'Obs_Minus_Forecast_adjusted_scaled', &
@@ -803,7 +815,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
         call nc_diag_read_get_var(iunit, 'Inverse_Observation_Error_scaled', &
                                   Inv_Error_scaled)
      endif
-
+     
      if (lupd_satbiasc) then ! bias predictors only needed if lupd_satbiasc=T
         allocate(BC_Fixed_Scan_Position(nobs), BCPred_Constant(nobs), BCPred_Scan_Angle(nobs), &
                  BCPred_Cloud_Liquid_Water(nobs), BCPred_Lapse_Rate_Squared(nobs),             &
@@ -847,7 +859,6 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
      t2 = mpi_wtime()
      tsum2 = tsum2 + t2-t1
 
-
      if(twofiles)then
         if (npefiles .eq. 0)  then
           ! read diag file (concatenated pe* files)
@@ -865,20 +876,50 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
        nobs2 = nc_diag_read_get_dim(iunit2,'nobs')
 
        if (nobs2 /= nobs) print *, nanal, trim(obsfile), nobs, nobs2
-
+       
        if (use_correlated_oberrs) then
            allocate(Obs_Minus_Forecast_adjusted_scaled2(nobs))
            call nc_diag_read_get_var(iunit2, 'Obs_Minus_Forecast_adjusted_scaled', &
                                      Obs_Minus_Forecast_adjusted_scaled2)
        else
            allocate(Obs_Minus_Forecast_adjusted2(nobs))
-           call nc_diag_read_get_var(iunit2, 'Obs_Minus_Forecast_adjusted', &
+           ! JPOTERJOY: TEMP
+           if (pf_flag .and. lupd_satbiasc) then
+              call nc_diag_read_get_var(iunit2, 'Obs_Minus_Forecast_unadjusted', &
+                   Obs_Minus_Forecast_adjusted2)
+           else
+              call nc_diag_read_get_var(iunit2, 'Obs_Minus_Forecast_adjusted', &
                                      Obs_Minus_Forecast_adjusted2)
+          endif           
        endif
+
+       ! JPOTERJOY
+       if (pf_flag .and. lupd_satbiasc) then ! bias predictors only needed if lupd_satbiasc=T
+
+          call nc_diag_read_get_var(iunit2, 'BC_Fixed_Scan_Position', BC_Fixed_Scan_Position)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Constant', BCPred_Constant)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Scan_Angle', BCPred_Scan_Angle)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Cloud_Liquid_Water', BCPred_Cloud_Liquid_Water)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Lapse_Rate_Squared', BCPred_Lapse_Rate_Squared)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Lapse_Rate', BCPred_Lapse_Rate)
+          call nc_diag_read_get_var(iunit2, 'BCPred_Cosine_Latitude_times_Node', BCPred_Cosine_Latitude_times_Node) 
+          call nc_diag_read_get_var(iunit2, 'BCPred_Sine_Latitude', BCPred_Sine_Latitude)
+
+          if (emiss_bc) then
+             call nc_diag_read_get_var(iunit2, 'BCPred_Emissivity', BCPred_Emissivity)
+          endif
+
+          if (adp_anglebc) then
+             call nc_diag_read_get_global_attr(iunit2, "angord", angord)
+             call nc_diag_read_get_var(iunit2, 'BCPred_angord', BCPred_angord)
+          endif
+          
+       endif
+
        call nc_diag_read_close(obsfile2)
-
-     end if
-
+       
+     endif ! lupd_satbiasc=T, read bias predictors
+     
      do i = 1, nobs
         nobdiag = nobdiag + 1
         if (Use_Flag(chind(i)) < 1) cycle
@@ -900,14 +941,22 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
         x_lon(nob) = Longitude(i)
         x_lat(nob) = Latitude(i)
         x_time(nob) = Time(i)
-        ! bias corrected Hx
-        if (use_correlated_oberrs) then
-           x_obs(nob) = Observation_scaled(i)
-           hx_mean(nob) = x_obs(nob) - Obs_Minus_Forecast_adjusted_scaled(i)
+
+        ! JPOTERJOY: BC is applied to perturbation states instead
+        if (pf_flag .and. lupd_satbiasc) then
+          x_obs(nob) = Observation(i)
+          hx_mean(nob) = x_obs(nob) - Obs_Minus_Forecast_unadjusted(i)
         else
-           x_obs(nob) = Observation(i)
-           hx_mean(nob) = x_obs(nob) - Obs_Minus_Forecast_adjusted(i)
+           ! bias corrected Hx           
+           if (use_correlated_oberrs) then
+              x_obs(nob) = Observation_scaled(i)
+              hx_mean(nob) = x_obs(nob) - Obs_Minus_Forecast_adjusted_scaled(i)
+           else
+              x_obs(nob) = Observation(i)
+              hx_mean(nob) = x_obs(nob) - Obs_Minus_Forecast_adjusted(i)
+           endif
         endif
+        
         ! un-bias corrected Hx
         hx_mean_nobc(nob) = x_obs(nob) - Obs_Minus_Forecast_unadjusted(i)
 
@@ -916,7 +965,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
            ! use_correlated_oberrs implies lobsdiag_forenkf
            if (.not. lobsdiag_forenkf) then
               hx(nob) = x_obs(nob) - Obs_Minus_Forecast_adjusted2(i)
-           ! run linearized Hx
+              ! run linearized Hx
            else
               call new(dhx_dx_read, nnz, nind)
               dhx_dx_read%st_ind = Observation_Operator_Jacobian_stind(:,i)
@@ -957,13 +1006,15 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
         endif
 
         x_errorig(nob) = error_variance(chind(i))**2
+
         if (use_correlated_oberrs) then
            x_err(nob) = (1._r_kind/Inv_Error_scaled(i))**2
         else
            x_err(nob) = (1._r_kind/Inv_Error(i))**2
         endif
-        x_press(nob) = Pressure(i)
 
+        x_press(nob) = Pressure(i)
+       
 ! DTK:  **NOTE**
 !       The bifix term will need to be expanded if/when the GSI/GDAS goes to using
 !       a higher polynomial version of the angle dependent bias correction (if
@@ -982,6 +1033,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
 !  pred(11,:) = second order polynomial of angle bias correction
 !  pred(12,:) = first order polynomial of angle bias correction
          if (lupd_satbiasc) then ! bias predictors only used if lupd_satbiasc=T
+
             x_biaspred(1,nob) = BCPred_Constant(i) !  global offset
             x_biaspred(2,nob) = BCPred_Scan_Angle(i) ! zenith angle predictor, not used
             x_biaspred(3,nob) = BCPred_Cloud_Liquid_Water(i) ! CLW bias correction
@@ -995,7 +1047,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
             else
                nn = 8
             endif
-
+           
             if (adp_anglebc) then
                x_biaspred(nn  ,nob)  = BCPred_angord(1,i) ! 4th order scan angle (predictor)
                x_biaspred(nn+1,nob)  = BCPred_angord(2,i) ! 3rd order scan angle (predictor)
@@ -1005,6 +1057,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
             ! total angle dependent bias correction (sum of four terms)
             x_biaspred(npred+1,nob) = BC_Fixed_Scan_Position(i) 
          else
+
             x_biaspred(:,nob)=zero ! lupd_biaspredc=F, don't need bias predictors
          endif
 
@@ -1018,6 +1071,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
          deallocate(Obs_Minus_Forecast_adjusted_scaled,Inv_Error_scaled,&
                     Observation_scaled)
      endif
+
      if (lupd_satbiasc) then ! bias predictors only used if lupd_satbiasc=T
         deallocate(BC_Fixed_Scan_Position, BCPred_Constant, BCPred_Scan_Angle,      &
                   BCPred_Cloud_Liquid_Water, BCPred_Lapse_Rate_Squared,             &
@@ -1027,6 +1081,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
         if (emiss_bc)    deallocate(BCPred_Emissivity)
         if (adp_anglebc) deallocate(BCPred_angord)
      endif
+
      if (twofiles) then
          deallocate(Obs_Minus_Forecast_adjusted2)
          if (use_correlated_oberrs) deallocate(Obs_Minus_Forecast_adjusted_scaled2)
@@ -1037,7 +1092,9 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
      endif
 
      enddo peloop ! ipe
- enddo ! satellite
+
+enddo ! satellite
+
  if (nanal == nanals) print *,'radiance ob profiles, total obs',nprof,nob
  if (nanal == nanals .and. lobsdiag_forenkf) print *,'time in calc_linhx for sat obs on proc',nproc,' = ',tsum
  if (nanal == nanals) print *,'time in read_raddiag_data for sat obs on proc',nproc,' = ',tsum2
@@ -1050,7 +1107,7 @@ subroutine get_satobs_data_nc(obspath, datestring, nobs_max, nobs_maxdiag, hx_me
       print *,'number of total diag obs not what expected in get_satobs_data',nobdiag,nobs_maxdiag
       call stop2(92)
   end if
-
+  
  end subroutine get_satobs_data_nc
 
 ! write spread diagnostics

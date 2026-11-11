@@ -1,0 +1,1601 @@
+module pf
+!$$$  module documentation block
+!
+! module: pf                           Update model state variables with local PF.
+!                                      
+!
+! prgmmr: poterjoy         org: noaa aoml               date: 2017-04-26
+!        
+! NOTE: This code is modified from the enkf module written by Jeff Whitaker. 
+!
+! Abstract: This module contains all the necessary code for running the local PF
+!   of Poterjoy (2022) in GSI. It is based on the pre-existing enkf module. For 
+!   details on parallelization strategy and code structure, read description in 
+!   enkf.f90. For now, weights are calculated for each state variable, but they are 
+!   only needed for each model grid point. To reduce the computational cost, future 
+!   implimentations of the local PF should calculate weights only for grid points.
+!
+! Public Subroutines:
+!   pf_update: performs the pf update (calls update_biascorr to perform
+!   the bias coefficient update.  The EnKF/bias coefficient update is 
+!   iterated numiter times. This 
+!
+! Public Variables: None
+!
+! Modules Used: kinds, constants, params, covlocal, mpisetup, loadbal, statevec,
+!               kdtree2_module, enkf_obsmod, radinfo, radbias, gridinfo
+!
+! program history log:
+!   2017-04-26:  JPOTERJOY: started modification for local PF 
+!   2018-06-01:  JPOTERJOY: finalized code for testing with HWRF
+!   2021-01-20:  JPOTERJOY: updated to reflect recent GSI upgrades 
+!
+! attributes:
+!   language: f95
+!
+!$$$
+
+! JPOTERJOY NOTES: - The current version is hard-coded to use iterative resampling
+!                    with a max of three iterations. 
+!
+!                  - To maintain diversity in particles, the PF pre-calculates "beta"
+!                    coefficients for each location in model and obs space. Dividing 
+!                    the log of pre-normalized weights by each beta guarantees the 
+!                    resulting weights have an effective ensemble size greater than 
+!                    or equal to frac_neff*nanals, where frac_neff is specified in the
+!                    namelist.
+!
+!                  - Radiance bias correction coefficients can be calculated
+!                    by uncommenting lines indicated below (search for "bias
+!                    correction" in iterative resampling loop. This part of the
+!                    code has not yet been tested.
+!
+!                  - The code is not written for efficiency. More work is needed to 
+!                    optimize various portions of the filter update steps.
+
+use innovstats, only: print_innovstats
+use mpimod, only: mpi_comm_world
+use mpisetup, only: mpi_real4,mpi_sum,mpi_comm_io,mpi_in_place,numproc,nproc,&
+                mpi_integer,mpi_wtime,mpi_status,mpi_real8,mpi_max,mpi_realkind,&
+                mpi_2real,mpi_minloc,mpi_real
+use covlocal, only:  taper
+use kinds, only: r_double,i_kind,r_single,r_single,r_kind
+use kdtree2_module, only: kdtree2_r_nearest, kdtree2_result
+use loadbal, only: numobsperproc, numptsperproc, indxproc_obs, iprocob, &
+                   indxproc, lnp_chunk, kdtree_obs, kdtree_grid, &
+                   ensmean_obchunk, indxob_chunk, oblnp_chunk, nobs_max, &
+                   obtime_chunk, grdloc_chunk, obloc_chunk, &
+                   npts_max, anal_obchunk_prior, ensmean_chunk, anal_chunk, &
+                   ensmean_chunk_prior
+use controlvec, only: cvars3d,  ncdim, index_pres
+use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
+                  nobstot, nobs_conv, nobs_oz, nobs_sat,&
+                  obfit_prior, obfit_post, obsprd_prior, obsprd_post, obtime,&
+                  obtype, oberrvarmean, numobspersat, deltapredx, biaspreds,&
+                  oberrvar_orig, probgrosserr, prpgerr,&
+                  corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
+use constants, only: pi, one, zero, two
+use params, only: sprd_tol, datapath, nanals,&
+                  sortinc,numiter,nlevs,nvars,&
+                  zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
+                  nbackgrounds,nhr_anal,fhr_assim,&
+                  iseed_perturbed_obs, frac_neff, pf_alpha, pf_kddm, pf_bwnorm, &
+                  min_res, max_iter, taperanalperts
+use radinfo, only: npred,nusis,nuchan,jpch_rad,predx
+use radbias, only: apply_biascorr, update_biascorr
+use gridinfo, only: nlevs_pres, taper_vert
+use sorting, only: quicksort, isort
+use mpeu_util, only: getindex
+
+implicit none
+
+private
+public :: pf_update
+
+contains
+
+subroutine pf_update()
+!------------------------------------------------------------------------
+!
+!  Main assimilation routine for local particle filter: J. Poterjoy Apr. 2017
+! 
+
+use random_normal, only : rnorm, set_random_seed
+
+! local variables.
+integer(i_kind) nob,nob1,nob2,npob,nf,nf2,ii,nobx,nskip,i,nrej, &
+                niter,maxiter,npt,nuse,ncount,nb,outniter,maxoutiter
+real(r_single) dist,lnsig,obt,corrlengthinv,lnsiglinv,obtimelinv
+real(r_single) corrsqr
+real(r_double) :: t1,t2,t3,t4,t5,t6,tbegin,tend,wepsilon,woepsilon
+real(r_single) :: max_res,max_beta,m1,m2,m3, &
+                c_t1,c_t2,c_t3,c_norm,c_ev,diff_u,diff_p,diff_q
+real(r_single) r_nanals,r_nanalsm1,neff
+real(r_single),allocatable, dimension(:,:) :: anal_obchunk
+real(r_single),dimension(nobstot):: oberrvaruse
+real(r_single) r
+integer(i_kind), allocatable, dimension(:) :: indxassim,iskip
+real(r_single), allocatable, dimension(:) :: taper_disob,taper_disgrd
+integer(i_kind) ierr
+! kd-tree search results
+type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
+integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
+real(r_single),dimension(nlevs_pres):: taperv
+logical lastiter, kdgrid, kdobs, do_update
+
+! New variables for local PF 
+character(8)  :: date
+character(10) :: time
+character(255) :: msgstring
+real(r_single) :: ens_var, ens_mean, em, ev
+real(r_double) :: hw(nanals), w2(nanals), wt(nanals)
+real(r_single) :: wn(nanals), ws, taper_coeff, taper_thresh
+real(r_single) :: d(nanals), rnear
+real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals)
+integer(i_kind) :: indx(nanals), n
+real(r_single),parameter :: four = 4.0_r_single
+real(r_single),parameter :: six = 6.0_r_single
+real(r_single),allocatable, dimension(:,:,:,:) :: prior_chunk
+real(r_single),allocatable, dimension(:) :: ensmean_obchunk_prior, buffertmp
+real(r_single),allocatable, dimension(:,:,:,:) :: wo
+real(r_single),allocatable, dimension(:,:) :: hwo
+real(r_single),allocatable, dimension(:,:) :: hwop
+real(r_single),allocatable, dimension(:,:,:) :: beta_x, res_x
+real(r_single),allocatable, dimension(:) :: beta_y, res_y
+real(r_single),allocatable, dimension(:,:,:) :: ensmean_chunk_prior_temp
+real(r_single) normdepart, pnge, width
+
+allocate(ensmean_chunk_prior_temp(npts_max,ncdim,nbackgrounds))
+
+! allocate temporary arrays.
+allocate(anal_obchunk(nanals,nobs_max))
+allocate(sresults1(numptsperproc(nproc+1)),taper_disgrd(numptsperproc(nproc+1)))
+allocate(sresults2(numobsperproc(nproc+1)),taper_disob(numobsperproc(nproc+1)))
+allocate(buffertmp(nobstot))
+! index array that controls assimilation order
+allocate(indxassim(nobstot),iskip(nobstot))
+
+! New arrays for local PF
+allocate(prior_chunk(nanals,npts_max,ncdim,nbackgrounds))
+allocate(ensmean_obchunk_prior(nobs_max))
+
+allocate(wo(nanals,npts_max,nlevs_pres,nbackgrounds))
+allocate(beta_x(npts_max,nlevs_pres,nbackgrounds))
+allocate(hwo(nanals,nobs_max),beta_y(nobs_max))
+allocate(hwop(nanals,nobstot))
+allocate(res_y(nobs_max))
+allocate(res_x(npts_max,nlevs_pres,nbackgrounds))
+
+! define a few frequently used parameters
+r_nanals=one/float(nanals)
+r_nanalsm1=one/float(nanals-1)
+taper_thresh = epsilon(taper_coeff)
+neff = frac_neff*float(nanals)
+wepsilon = 1E-30_r_double
+!woepsilon = 1E-5_r_double * r_nanals
+
+! initialize some arrays with first-guess values.
+obfit_post(1:nobstot) = obfit_prior(1:nobstot)
+obsprd_post(1:nobstot) = obsprd_prior(1:nobstot)
+anal_obchunk = anal_obchunk_prior
+
+! Check to see if kdtree structures are associated
+kdgrid=associated(kdtree_grid)
+kdobs=associated(kdtree_obs)
+
+! The satellite bias correction loop is borrowed for the PF beta-inflation
+! algorithm. Here, the PF is forced to go through at least 2 iterations 
+! for sat radiance loop; beta factors for particle weights are estimated 
+! on first iteration, thus requiring the minimum number of 2.
+
+! Initialize residuals
+res_x = one - min_res
+res_y = one - min_res
+max_res = one - min_res
+
+if (nproc .eq. 0) then
+  write(msgstring, '(A,F4.2)') &
+       '   PF weights use min_res of ',min_res
+  write(6,'(A)') trim(msgstring)
+end if
+
+! Obs quality control steps
+nrej = 0
+if (varqc) then
+  if (huber) then ! "huber norm" QC
+    do nob=1,nobstot
+      normdepart = obfit_post(nob)/sqrt(oberrvar(nob))
+      ! depends of 2 parameters: zhuberright, zhuberleft.
+      if (normdepart < -zhuberleft) then
+         pnge = zhuberleft/abs(normdepart)
+      else if (normdepart > zhuberright) then
+         pnge = zhuberright/abs(normdepart)
+      else
+         pnge = one
+      end if
+      ! eqn 17 in Dharssi, Lorenc and Inglesby
+      ! divide ob error by prob of gross error not occurring.
+      oberrvaruse(nob) = oberrvar(nob)/pnge
+      ! pnge is the prob that the ob *does not* contain a gross error.
+      ! assume rejected if prob of gross err > 50%.
+      probgrosserr(nob) = one-pnge
+      if (probgrosserr(nob) > 0.5_r_single) then 
+         nrej=nrej+1
+      endif
+    end do
+  else ! "flat-tail" QC.
+    do nob=1,nobstot
+      ! original form, gross error cutoff a multiple of ob error st dev.
+      ! here gross err cutoff proportional to ensemble spread plus ob error
+      ! Dharssi, Lorenc and Inglesby eqn (1) a = grosserrw*sqrt(S+R) 
+      width = sprd_tol*sqrt(obsprd_prior(nob)+oberrvar(nob))
+      pnge = prpgerr(nob)*sqrt(2.*pi*oberrvar(nob))/((one-prpgerr(nob))*(2.*width))
+      normdepart = obfit_post(nob)/sqrt(oberrvar(nob))
+      pnge = one - (pnge/(pnge+exp(-normdepart**2/2._r_single)))
+      ! eqn 17 in Dharssi, Lorenc and Inglesby
+      ! divide ob error by prob of gross error not occurring.
+      oberrvaruse(nob) = oberrvar(nob)/pnge
+      ! pnge is the prob that the ob *does not* contain a gross error.
+      ! assume rejected if prob of gross err > 50%.
+      probgrosserr(nob) = one-pnge
+      if (probgrosserr(nob) > 0.5_r_single) then 
+         nrej=nrej+1
+      endif
+    end do
+  endif
+else
+  do nob=1,nobstot
+     oberrvaruse(nob) = oberrvar(nob)
+  end do
+end if
+
+! Avoid repeated divisions by 2 * oberrvar
+oberrvaruse = one / (two * oberrvaruse)
+
+! The outer iterations are for "iterative resampling." This approach
+! break observations into parts, like iterative ensemble Kalman smoothers.
+maxoutiter=max_iter
+
+! Tempering loop
+temperingloop: do outniter=1,maxoutiter
+
+  ! Initialize vector for indicating whether a low-impact ob should be skipped.
+  iskip = 0
+  
+  if (outniter == 1) then
+    maxiter = max(numiter,2)
+  else
+    maxiter = 2
+  endif
+
+  ! Update first-guess arrays between outer iterations
+  prior_chunk = anal_chunk
+  anal_obchunk_prior = anal_obchunk
+
+  ensmean_chunk_prior_temp = ensmean_chunk
+  ensmean_obchunk_prior = ensmean_obchunk
+
+  ! Reset regularization and importance weights each outer iteration
+  beta_x = one
+  beta_y = one
+  hwop = zero
+  
+  if (nproc .eq. 0) then
+    write(msgstring, '(A,I3,A,I3)') &
+                      '   Performing outer PF iteration number ',outniter,' of ',maxoutiter
+    write(6,'(A)') trim(msgstring)
+  end if
+
+  do nob=1,nobstot
+
+    ! Current ob and the task owning its prior
+    npob = iprocob(nob)
+
+    ! Owner calculates importance weights for given ob
+    if (nproc == npob) then
+      nob1 = indxob_chunk(nob)
+      d = ( ob(nob) - ( anal_obchunk_prior(1:nanals,nob1) + ensmean_obchunk_prior(nob1)) )
+      d = d*d*oberrvaruse(nob)
+      d = d - minval(d)
+      ! TEMP
+!      call pf_regularization_minw(d, woepsilon, nanals, ws)
+!      hw = exp(-d*ws)
+      hw = exp(-d)      
+      hw = hw / sum(hw)
+      d = -log(hw)
+    end if
+
+    ! Everyone gets copies of -log(importance weights) for current observation
+    call mpi_bcast(d,nanals,mpi_real4,npob,mpi_comm_world,ierr)
+    hwop(1:nanals,nob) = d
+
+    ! Determine whether to skip ob
+    hw = exp(-d)
+    hw = hw / sum(hw)
+    if (one > 0.99_r_single*nanals*sum(hw**2) ) then
+      iskip(nob) = 1
+    end if
+
+  end do
+  
+  ! First iteration caclulates beta coefficients for preventing weight collapse.
+  ! Second iteration performs regularized update 
+  do niter=1,maxiter
+
+    ! For keeping track of obs at same location
+    nsame = 0
+    
+    if (nproc .eq. 0) then
+      write(msgstring, '(A,I3,A,I3)') &
+                        '   Performing PF inner iteration number ',niter,' of ',maxiter
+      write(6,'(A)') trim(msgstring)
+    end if
+   
+    lastiter = niter == maxiter
+
+    do_update = .true.
+    nobm = 1
+    ncount = 0
+    t2 = zero
+    t3 = zero
+    t4 = zero
+    t5 = zero
+    t6 = zero
+    tbegin = mpi_wtime()
+    
+    ! Choose assimilation order 
+    if (niter == 1) then
+      do nob=1,nobstot
+        if (iskip(nob) .eq. 1) then
+          buffertmp(nob) = 99999999.0_r_single
+        else
+          buffertmp(nob) = sum( obloc(:,nob)**2 )
+        endif
+      end do
+      call quicksort(nobstot, buffertmp, indxassim)
+    endif
+  
+    ! Reset obs and state-space weights each inner iteration
+    hwo = zero
+    wo = zero
+    hw = zero
+    
+    ! Loop over obs that have not been rejected or skipped
+    obsloop: do nobx=1,nobstot
+
+      ! Keep track of number of obs
+      ncount = ncount + 1
+       
+      if (lastiter .and. nproc == 0 .and. mod(nobx, 1000) == 0 ) then
+        write(msgstring, '(A,I7)') '   Assimilating ob number ',nobx
+        write(6,'(A)') trim(msgstring)
+      end if
+     
+      if ( niter == 1 .and. nproc == 0 .and. mod(nobx, 1000) == 0 ) then
+        write(msgstring, '(A,I7)') '   Processing ob number ',nobx
+        write(6,'(A)') trim(msgstring)
+      end if
+
+      t1 = mpi_wtime()
+
+      ! Current ob and the task owning its prior
+      nob = indxassim(nobx)
+      npob = iprocob(nob)
+
+      ! Skip obs if impact is small
+      if ( iskip(nob) == 1 ) then
+        cycle obsloop
+      end if
+
+      ! Get distance to next ob to decide whether to batch importance weights 
+      if (nobx < nobstot) then
+        rnear = sum( (obloc(:,nob) - obloc(:,indxassim(nobx+1)))**2, 1)
+      else
+        rnear = 9999_r_single
+      end if
+
+      ! Running total of -log importance weights
+      hw = hw + hwop(1:nanals,nob)
+      hw = hw - minval(hw)
+      
+      ! Accumulate weights for obs at same location
+      if ( rnear .lt. taper_thresh ) then
+        nsame=nsame+1
+        cycle obsloop
+      else
+         ! Current weights for marginals
+! TEMP         
+!        call pf_regularization_minw(real(hw), woepsilon, nanals, ws)
+!        hw = exp(-hw*ws)
+        hw = exp(-hw)         
+        hw = hw / sum(hw)
+        wt = float(nanals)*hw - one
+        if (niter > 1) then
+          if (one < 0.99_r_single*nanals*sum(hw*hw) ) then
+             if (nproc == npob) then
+                nob1 = indxob_chunk(nob)
+            ! TEMP
+!              w2 = hwo(1:nanals,nob1)*beta_y(nob1) - log(hw*nanals)
+!              call pf_regularization_minw(real(w2), woepsilon, nanals, ws)
+!              w2 = exp(-w2*ws)
+!              w2 = w2 / sum(w2)
+              w2 = hw
+              call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, indx)
+            end if
+            call mpi_bcast(indx,nanals,mpi_integer,npob,mpi_comm_world,ierr)
+          else
+            do nn = 1, nanals
+              indx(nn) = nn
+            end do
+          end if
+        end if
+      end if
+
+      t2 = t2 + mpi_wtime() - t1
+      t1 = mpi_wtime()
+      
+      !-------------------------------------------------------------------
+      ! Values needed for time and space localization
+      corrsqr = corrlengthsq(nob)
+      corrlengthinv=one/corrsqr
+      lnsiglinv=one/lnsigl(nob)
+      obtimelinv=one/obtimel(nob)
+
+      !  Only need to recalculate nearest points when lat/lon is different
+      if ( nobx == 1 .or. &
+          abs(obloclat(nob)-obloclat(nobm)) .gt. taper_thresh .or. &
+          abs(obloclon(nob)-obloclon(nobm)) .gt. taper_thresh .or. &
+          abs(corrlengthsq(nob)-corrlengthsq(nobm)) .gt. taper_thresh) then
+           
+        ! Store ob index for next iteration
+        nobm=nob
+
+        ! Find observations and model points near current ob being assimilated
+        ! (using a kd-tree for speed).
+
+        ! Obs space part
+        nf = 0
+        if (kdobs) then
+           call kdtree2_r_nearest(tp=kdtree_obs,qv=obloc(:,nob),r2=corrsqr,&
+               nfound=nf,nalloc=numobsperproc(nproc+1),results=sresults2)
+        else
+          ! use brute force search if number of obs on this proc <= 3
+          do nob1=1,numobsperproc(nproc+1)
+            r = sum( (obloc(:,nob)-obloc_chunk(:,nob1))**2, 1 )
+            if (r < corrsqr) then
+              nf = nf + 1
+              sresults2(nf)%idx = nob1
+              sresults2(nf)%dis = r
+            end if     
+          end do
+        end if
+
+        do nob1=1,nf
+          ! ozone obs only affect ozone (if univaroz is .true.).
+          nob2 = sresults2(nob1)%idx
+          if (univaroz .and. obtype(nob)(1:3) .eq. ' oz' .and. obtype(indxproc_obs(nproc+1,nob2))(1:3) .ne. ' oz') then
+             taper_disob(nob1) = 0.0_r_single
+          else
+             dist = sqrt(sresults2(nob1)%dis*corrlengthinv)
+             taper_disob(nob1) = taper(dist)
+          endif
+        end do
+
+        ! Model space part
+        nf2=0
+
+        ! Search analysis grid points for those within corrlength of 
+        ! ob being assimilated (using a kd-tree for speed).
+        if (kdgrid) then
+          call kdtree2_r_nearest(tp=kdtree_grid,qv=obloc(:,nob),r2=corrsqr,&
+               nfound=nf2,nalloc=numptsperproc(nproc+1),results=sresults1)
+        else
+          ! use brute force search if number of grid points on this proc <= 3
+          do npt=1,numptsperproc(nproc+1)
+            r = sum( (obloc(:,nob)-grdloc_chunk(:,npt))**2, 1 )
+            if (r < corrsqr) then
+              nf2 = nf2 + 1
+              sresults1(nf2)%idx = npt
+              sresults1(nf2)%dis = r
+            end if
+          end do
+        end if
+
+        ! Get localization coefficient corresponding to neighboring grid points
+        do nob1=1,nf2
+          dist = sqrt(sresults1(nob1)%dis*corrlengthinv)
+          taper_disgrd(nob1) = taper(dist)
+        end do
+        
+      end if
+      
+      t3 = t3 + mpi_wtime() - t1
+      t1 = mpi_wtime()
+
+      !-------------------------------------------------------------------
+      ! Skip update when Neff > threshold
+      if ( niter == 2 .and. indx(1) .gt. 0 ) then
+        do_update = .true.
+      else
+        do_update = .false.         
+      endif
+
+      ! Update marginal weights and state variables
+      oz_ind = getindex(cvars3d, 'oz')
+      if (univaroz .and. obtype(nob)(1:3) .eq. ' oz' .and. oz_ind > 0) then ! ozone obs only affect ozone
+        nn1 = (oz_ind-1)*nlevs+1
+        nn2 = oz_ind*nlevs
+      else
+        nn1 = 1
+        nn2 = ncdim
+      end if
+
+      ! Model space update. Called for regularization on first iteration and state update on second iteration.
+      if (nf2 > 0) then
+
+!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws)
+         do ii=1,nf2 ! loop over nearby horiz grid points
+          do nb=1,nbackgrounds ! loop over background time levels
+            !taper_disgrd is horizontal localization and taper(obt*obtimelinv) is time localization
+            obt = abs(obtime(nob)-(nhr_anal(nb)-fhr_assim))
+            taper_coeff=taper_disgrd(ii)*taper(obt*obtimelinv)*pf_alpha
+            i = sresults1(ii)%idx
+
+            taperv = zero
+            do nn=1,nlevs_pres
+              lnsig = abs(lnp_chunk(i,nn)-oblnp(nob))
+              ! taper(lnsig*lnsiglinv) is vertical localization
+              if(lnsig < lnsigl(nob)) then
+                 taperv(nn)=taper_coeff*taper(lnsig*lnsiglinv)
+              end if
+
+              if (taperv(nn) .gt. taper_thresh) then
+                wn = log( wt*taperv(nn) + one + wepsilon)
+                wn = wo(1:nanals,i,nn,nb) - wn
+                wn = wn - minval(wn)
+                wo(1:nanals,i,nn,nb) = wn
+             end if
+            end do
+
+            if (do_update) then
+
+              state_update: do nn=nn1,nn2
+
+                nnn=index_pres(nn)
+                ws = beta_x(i,nnn,nb)
+                taper_coeff = taperv(nnn)*ws
+
+                if (taper_coeff .gt. taper_thresh) then
+                   
+                  ! Particles from previous updates
+                  prior_ens = prior_chunk(1:nanals,i,nn,nb) + ensmean_chunk_prior_temp(i,nn,nb)
+                  if (all(prior_ens == prior_ens(1))) cycle state_update
+
+                  post_ens(1:nanals) = anal_chunk(1:nanals,i,nn,nb) + ensmean_chunk(i,nn,nb)                        
+                  if (all(post_ens == post_ens(1))) cycle state_update
+                  
+                  ! Weights for computing moments
+                  w2 = exp(-wo(1:nanals,i,nnn,nb)*ws)
+                  w2 = w2 / sum(w2)
+
+                  ! Calculate posterior mean
+                  ens_mean = sum(w2*prior_ens)
+                  ensmean_chunk(i,nn,nb) = ens_mean
+
+                  ! Remove posterior mean
+                  post_ens = post_ens - ens_mean
+                  prior_ens = prior_ens - ens_mean
+                  samp_ens = prior_ens(indx)
+
+                  ens_var = sum( w2*prior_ens*prior_ens ) / (one - sum(w2*w2))
+                  post_ens = taper_coeff*samp_ens + (one - taper_coeff)*post_ens
+                  
+                  em = sum(post_ens)*r_nanals
+                  d = post_ens - em
+                  em = sum(d*d)*r_nanalsm1
+
+                  if (em .gt. taper_thresh) then
+                    anal_chunk(1:nanals,i,nn,nb) = d * sqrt(ens_var/em)
+                  else
+                    anal_chunk(1:nanals,i,nn,nb) = d
+                  endif
+                  
+                end if ! check if state is within localization region
+              end do state_update ! end loop over vertical levels
+            end if ! do update
+          end do ! end loop over background time levels
+        end do ! end loop over nearby horiz grid points
+!$omp end parallel do
+      end if ! nf2 > 0
+
+      t4 = t4 + mpi_wtime() - t1
+      t1 = mpi_wtime()
+
+      ! Obs-space update performed on each iteration
+      if (nf > 0) then
+         !$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws)
+        obs_update: do nob1=1,nf
+
+          nob2 = sresults2(nob1)%idx
+          lnsig = abs(oblnp(nob)-oblnp_chunk(nob2))
+          ws = beta_y(nob2)
+
+          if ( ws .lt. taper_thresh ) cycle obs_update
+
+          if (lnsig .lt. lnsigl(nob) .and. taper_disob(nob1) .gt. zero) then
+
+            obt = abs(obtime(nob)-obtime_chunk(nob2))
+            if (obt .lt. obtimel(nob)) then
+
+              ! Update only when sample variance and localization coefficient are non-zero
+          
+              taper_coeff = taper_disob(nob1)*taper(lnsig*lnsiglinv)*taper(obt*obtimelinv)*pf_alpha
+
+              if ( taper_coeff .gt. taper_thresh ) then
+
+                 ! Running sum of -log( localized weights)
+                wn = log( wt*taper_coeff + one + wepsilon)
+                wn = hwo(1:nanals,nob2) - wn
+                wn = wn - minval(wn)
+                hwo(1:nanals,nob2) = wn
+                
+                if (do_update) then
+                  
+                  prior_ens = anal_obchunk_prior(1:nanals,nob2) + ensmean_obchunk_prior(nob2)
+                  if (all(prior_ens == prior_ens(1))) cycle obs_update
+                   
+                  post_ens = anal_obchunk(1:nanals,nob2) + ensmean_obchunk(nob2)
+                  if (all(post_ens == post_ens(1))) cycle obs_update
+                 
+                  ! Weights for computing moments
+                  w2 = exp(-hwo(1:nanals,nob2)*ws)
+                  w2 = w2 / sum(w2)
+                  
+! TEMP
+!if ( one / sum(w2*w2) .lt. neff ) then
+!  call pf_regularization(hwo(1:nanals,nob2)*ws, nanals, neff, em)
+!  ws = ws * em
+!  w2 = exp(-hwo(1:nanals,nob2)*ws)
+!  w2 = w2 / sum(w2)
+!  beta_y(nob2) = ws
+!end if                
+
+                  ! Calculate posterior mean
+                  ens_mean = sum(w2*prior_ens)
+                  ensmean_obchunk(nob2) = ens_mean
+                  
+                  ! Remove posterior mean
+                  post_ens = post_ens - ens_mean
+                  prior_ens = prior_ens - ens_mean
+                  samp_ens = prior_ens(indx)
+
+                  ! Modify taper coefficient with ws
+                  taper_coeff = taper_coeff * ws
+
+                  ens_var = sum( w2*prior_ens*prior_ens ) / (one - sum(w2*w2))
+                  post_ens = taper_coeff*samp_ens + (one - taper_coeff)*post_ens
+
+                  em = sum(post_ens)*r_nanals
+                  d = post_ens - em
+                  em = sum(d*d)*r_nanalsm1
+                  
+                  if (em .gt. taper_thresh) then
+                    anal_obchunk(1:nanals,nob2) = d * sqrt(ens_var/em)
+                  else
+                    anal_obchunk(1:nanals,nob2) = d
+                  endif
+
+                end if ! first iteration
+              end if ! check if update is needed
+            end if ! check if within time cutoff
+          end if ! check if in localization region
+       end do obs_update ! obs update loop
+!$omp end parallel do
+      end if ! no close obs.
+
+      t5 = t5 + mpi_wtime() - t1
+      t1 = mpi_wtime()
+
+      ! Reset hw
+      hw = zero
+     
+! JPOTERJOY: sanity check
+!if (nproc .eq. npob .and. lastiter) then
+!  nob1 = indxob_chunk(nob)
+!  print *, 'ob:',ob(nob)
+!  print *, 'ob err:',oberrvaruse(nob)
+!  print *, 'hwo:',hwo(:,nob1)
+!  print *, 'hw:',hw
+!  print *, 'indx:',indx
+!  print *, 'hx prior:',anal_obchunk_prior(:,nob1) + ensmean_obchunk_prior(nob1)
+!  print *, 'hx post:',anal_obchunk(:,nob1) + ensmean_obchunk(nob1)
+!end if
+ 
+    end do obsloop ! loop over obs to assimilate
+
+    if (niter == 1) then
+
+      ! Calculate regularization terms
+      if (nproc == 0) then
+        write(6,*) 'Calculating obs space regularization factors'
+      end if
+
+!$omp parallel do schedule(dynamic,1) private(nob1,ws)
+      
+      do nob1=1,numobsperproc(nproc+1)
+
+        if ( res_y(nob1) > taper_thresh ) then
+
+          call pf_regularization(hwo(:,nob1), nanals, neff, ws)
+
+          ! Track residual of beta factors
+          if (res_y(nob1) - ws < taper_thresh) then
+            beta_y(nob1) = res_y(nob1)
+            res_y(nob1) = zero
+          else
+            beta_y(nob1) = ws
+            res_y(nob1) = res_y(nob1) - ws
+          endif
+           
+        else
+
+          beta_y(nob1) = zero
+  
+       end if
+            
+      end do
+
+!$omp end parallel do
+
+      ! Find global max residual
+      max_res = maxval(res_y)
+      call mpi_allreduce(max_res,ws,1,mpi_real4,mpi_max,mpi_comm_world,ierr)
+      max_res = ws
+
+      ! Calculate regularization terms
+      if (nproc == 0) then
+        write(6,*) 'Calculating state space regularization factors'
+      end if
+
+!$omp parallel do schedule(dynamic,1) private(nb,nn,i,ws)
+
+      do i=1,npts_max
+        do nn=1,nlevs_pres
+          do nb=1,nbackgrounds
+
+            if ( res_x(i,nn,nb) > taper_thresh ) then
+
+              call pf_regularization(wo(:,i,nn,nb), nanals, neff, ws)
+
+              ! Track residual of beta factors
+              if (res_x(i,nn,nb) - ws < taper_thresh) then
+                beta_x(i,nn,nb) = res_x(i,nn,nb)
+                res_x(i,nn,nb) = zero
+              else
+                beta_x(i,nn,nb) = ws
+                res_x(i,nn,nb) = res_x(i,nn,nb) - ws
+              end if
+
+            else
+
+              beta_x(i,nn,nb) = zero
+
+            end if
+
+          end do
+        end do
+      end do
+
+!$omp end parallel do
+      
+      if (nproc .eq. 0) write(*,*) 'Current max residual:',max_res
+!      if (nproc .eq. 0) write(*,*) 'hwo(1,:):',hwo(1,:)
+!      if (nproc .eq. 0) write(*,*) 'beta_y:',beta_y
+      
+    end if  ! first iteration
+    
+    ! JPOTERJOY: sanity check
+    !if (nproc .eq. 0) then
+    !  do n = 1,nobs_max
+    !    hw = one / sum( hwo(:,n)**2 )
+    !    print *, n,'min Neff:',minval(hw),'sum hwo:',sum(hw)
+    !  end do
+    !end if
+  
+    ! Additional corrections to state variables using KDDM
+    if (pf_kddm > 0 .and. lastiter) then
+
+      if (nproc .eq. 0) then
+        call date_and_time( date, time )
+        write(msgstring,*) 'KDDM begin time: ',time(1:2),':',time(3:4),':',time(5:6)
+        write(6,'(A)') trim(msgstring)
+      endif
+
+      ! Loop through everything in obs array
+!$omp parallel do schedule(dynamic,1) private(nob1,prior_ens,post_ens,w2,ws)
+      obs_kddm: do nob1=1,numobsperproc(nproc+1)
+
+        ws = beta_y(nob1)
+        if ( ws .lt. taper_thresh ) cycle obs_kddm
+
+        prior_ens = anal_obchunk_prior(:,nob1) + ensmean_obchunk_prior(nob1)
+        post_ens = anal_obchunk(:,nob1) + ensmean_obchunk(nob1)
+                
+        w2 = exp(-hwo(:,nob1)*ws)
+        w2 = w2/sum(w2)
+
+        if (any(w2 /= w2(1))) then
+
+!          call pf_kddm_update(post_ens,prior_ens,w2,nanals,pf_bwnorm)
+          call pf_kddm_update2(post_ens,prior_ens,w2)
+           
+          if (any(post_ens /= post_ens(1))) then
+            ensmean_obchunk(nob1) = sum(post_ens)*r_nanals
+            anal_obchunk(:,nob1) = post_ens - ensmean_obchunk(nob1)
+          endif
+
+        endif
+
+      end do obs_kddm
+!$omp end parallel do
+  
+      ! Loop through everything in state array
+!$omp parallel do schedule(dynamic,1) private(i,nn,nnn,n,nb,prior_ens,post_ens,w2,em,ws)
+      do i=1,npts_max
+        do nb=1,nbackgrounds        
+          state_kddm: do nn=1,ncdim
+
+            ! Get index in weighting matrix
+            nnn=index_pres(nn)
+
+            ws = beta_x(i,nnn,nb)
+            if ( ws .lt. taper_thresh ) cycle state_kddm
+
+            prior_ens = prior_chunk(1:nanals,i,nn,nb) + ensmean_chunk_prior_temp(i,nn,nb)
+            post_ens = anal_chunk(1:nanals,i,nn,nb) + ensmean_chunk(i,nn,nb)
+
+            w2 = exp(-wo(1:nanals,i,nnn,nb)*ws)
+            w2 = w2/sum(w2)  
+
+            if (any(w2 /= w2(1))) then
+
+!              call pf_kddm_update(post_ens,prior_ens,w2,nanals,pf_bwnorm)
+              call pf_kddm_update2(post_ens,prior_ens,w2)
+              
+              if (any(post_ens /= post_ens(1))) then
+                em = sum(post_ens) * r_nanals
+                ensmean_chunk(i,nn,nb) = em
+                anal_chunk(1:nanals,i,nn,nb) = post_ens - em
+              endif
+
+            endif
+
+          enddo state_kddm
+
+        enddo
+
+      enddo
+!$omp end parallel do
+
+      if (nproc .eq. 0) then
+        call date_and_time( date, time )
+        write(msgstring,*) 'KDDM end time: ',time(1:2),':',time(3:4),':',time(5:6)
+        write(6,'(A)') trim(msgstring)
+      endif
+
+    endif ! KDDM step
+
+    t6 = t6 + mpi_wtime() - t1
+  
+    ! Additional bookkeeping following serial assimilation
+    tend = mpi_wtime()
+    if (nproc .eq. 0) then
+
+      write(6,8003) niter,'timing on proc',nproc,' = ',tend-tbegin,t2,t3,t4,t5,t6
+     
+      nuse = 0
+      do nob1=1,ncount
+        nob = indxassim(nob1)
+        if (iskip(nob) .ne. 1) then
+          nuse = nuse + 1
+        endif
+      enddo
+      nskip = nobstot-nuse
+
+      if (lastiter) then
+        print *,nskip,' out of',nobstot,'obs skipped,',nuse,' obs used'
+        print *,nsame,' out of',nobstot,'have same location'
+        print *,nrej,' obs rejected by varqc'
+      end if
+      
+    endif
+    8003  format(i2,1x,a14,1x,i5,1x,a3,9(f7.2,1x))
+
+    t1 = mpi_wtime()
+
+    ! distribute the O-A stats to all processors.
+    buffertmp=zero
+    do nob1=1,numobsperproc(nproc+1)
+      nob2=indxproc_obs(nproc+1,nob1)
+      buffertmp(nob2) = ensmean_obchunk(nob1)
+    enddo
+
+    call mpi_allreduce(buffertmp,obfit_post,nobstot,mpi_real4,mpi_sum,mpi_comm_world,ierr)
+
+    ! JPOTERJOY: sanity check
+    !if (nproc == 0 .and. lastiter) then
+    !  do nob1=1,nobstot
+    !    write(*,*)'nob: ',nob1,'hx:',obfit_post(nob1),'y:',ob(nob1)
+    !  end do
+    !end if
+  
+    obfit_post = ob - obfit_post
+    if (nproc == 0) print *,'time to broadcast obfit_post = ',mpi_wtime()-t1,' secs, niter =',niter
+
+    ! distribute the HPaHT stats to all processors.
+    t1 = mpi_wtime()
+    buffertmp=zero
+    do nob1=1,numobsperproc(nproc+1)
+      nob2=indxproc_obs(nproc+1,nob1)
+      buffertmp(nob2) = sum(anal_obchunk(:,nob1)**2)*r_nanalsm1
+    end do
+   
+    call mpi_allreduce(buffertmp,obsprd_post,nobstot,mpi_real4,mpi_sum,mpi_comm_world,ierr)
+
+    if (nproc == 0) print *,'time to broadcast obsprd_post = ',mpi_wtime()-t1
+    
+    ! print innovation statistics for posterior on root task.
+    if (nproc == 0 .and. niter == 2) then
+      print *,'innovation statistics for current iteration:'
+      call print_innovstats(obfit_post, obsprd_post)
+    end if
+    
+    ! satellite bias correction update.
+
+    ! NOTE: Coefficients are only estimated on first outer iteration.
+  
+    ! JPOTERJOY: uncomment for satellite bias correction
+    !  if (nobs_sat > 0 .and. lupd_satbiasc .and. niter > 1 .and. outniter == 1) call update_biascorr(niter)  
+  
+  enddo ! niter loop
+
+  if (max_res < taper_thresh) then
+    if (nproc == 0) then
+      write(msgstring, '(A,I3)') &
+                        '   Total number of PF iterations: ',outniter
+      write(6,'(A)') trim(msgstring)
+    end if
+    exit temperingloop
+  end if
+
+enddo temperingloop ! tempering loop
+
+
+! optionally 'deflate' perturbations to reduce spread near top of model
+if (taperanalperts) then
+  do i=1,npts_max
+    do nb=1,nbackgrounds
+      do nn=1,ncdim
+        nnn=index_pres(nn)
+        if (nnn == nlevs+1) nnn=-1 ! 2d field
+        if (nnn > 0) then
+          anal_chunk(:,i,nn,nb) = taper_vert(nnn)*anal_chunk(:,i,nn,nb)
+        endif
+      enddo
+    enddo
+  enddo 
+endif
+
+! Prior variables that need to be updated if EnKF step follows LPF
+if (min_res > zero) then
+  anal_obchunk_prior = anal_obchunk
+  buffertmp=zero
+  do nob1=1,numobsperproc(nproc+1)
+    nob2 = indxproc_obs(nproc+1,nob1)
+    buffertmp(nob2) = ensmean_obchunk(nob1)
+  end do
+  call mpi_allreduce(buffertmp,ensmean_ob,nobstot,mpi_real4,mpi_sum,mpi_comm_world,ierr)
+end if
+
+!! TEMP
+!!anal_chunk = zero
+!!ensmean_chunk = zero
+!!$omp parallel do schedule(dynamic,1) private(w2,i,nb,nn,nnn)
+!do i=1,npts_max
+!  do nb=1,nbackgrounds
+!    do nn=1,ncdim
+!      nnn=index_pres(nn)
+!      if (beta_x(i,nnn,nb) .gt. zero) then
+!        w2 = exp(-wo(1:nanals,i,nnn,nb)*beta_x(i,nnn,nb))
+!        w2 = w2/sum(w2)
+!      else
+!        w2 = r_nanals
+!      end if
+!!      anal_chunk(1:nanals,i,nn,nb) = w2 - sum(w2)*r_nanals
+!!      ensmean_chunk(i,nn,nb) = sum(w2)*r_nanals
+!!      anal_chunk(1:nanals,i,nn,nb) = zero
+!!      ensmean_chunk(i,nn,nb) = one / sum(w2**2)
+!!      anal_chunk(1:nanals,i,nn,nb) = zero
+!      ensmean_chunk(i,nn,nb) = beta_x(i,nnn,nb)
+!!      ensmean_chunk(i,nn,nb) = res_x(i,nnn,nb)
+!!      ensmean_chunk(i,nn,nb) = sqrt( sum( anal_chunk(1:nanals,i,nn,nb)*anal_chunk(1:nanals,i,nn,nb) ) * r_nanalsm1 )
+!      anal_chunk(1:nanals,i,nn,nb) = zero
+!   end do
+!  end do
+!end do
+!!$omp end parallel do
+
+! free local temporary arrays.
+deallocate(ensmean_chunk_prior_temp)
+deallocate(ensmean_obchunk_prior)
+deallocate(taper_disob,taper_disgrd)
+deallocate(prior_chunk)
+deallocate(beta_x)
+deallocate(beta_y)
+deallocate(res_x)
+deallocate(res_y)
+deallocate(wo)
+deallocate(hwo)
+deallocate(hwop)
+
+! these allocated in loadbal, no longer needed
+if (min_res == 0.0) then
+  deallocate(anal_obchunk)
+  deallocate(anal_obchunk_prior)
+end if
+deallocate(sresults1,sresults2)
+deallocate(indxassim,buffertmp)
+
+end subroutine pf_update
+
+! JPOTERJOY: additional subroutines for local PF
+
+subroutine pf_regularization(lw, ens_size, Neff, beta)
+!------------------------------------------------------------------------
+!
+!  Calculate regularization factors for particle filter: J. Poterjoy Jun. 2019
+! 
+
+integer,  intent(in)        :: ens_size
+real(r_single), intent(in)  :: lw(ens_size)
+real(r_single), intent(in)  :: Neff
+real(r_single), intent(out) :: beta
+
+real(r_single) :: Neff_init, Neff_final, ke, km, ks, &
+                  tol, fke, fkm, fks, Neff_use
+real(r_double) :: w(ens_size), ws
+integer  :: i
+
+! Initial weights and Neff
+w = exp(-lw)
+ws = sum(w)
+w = w/ws
+Neff_init = one / sum( w**2 )
+!Neff_use = min(Neff,float(count( lw > one/epsilon(lw) ) ))
+Neff_use = Neff
+
+! Inflate if effective ensemble size is smaller than threshold
+if ( ( Neff_init < Neff_use ) .or. ( ws == zero ) ) then
+
+   ! Initial start and end bounds
+   ks = zero
+   ke = one
+
+   ! Apply bisection method to solve for k
+   tol = 0.00001_r_single
+   do i = 1,1000
+ 
+      ! Mid point
+      km = (ke + ks) / two
+  
+      ! Evaluate function at end points
+      w = exp(-lw*ks)
+      if (sum(w) == zero) then
+         fks = Neff_use - one
+      else
+         w = w / sum(w)
+         fks = Neff_use - one / sum(w**2)
+      end if
+
+      w = exp(-lw*ke)
+      w = w / sum(w)
+      fke = Neff_use - one / sum(w**2)
+
+      ! Evaluate function at mid points
+      w = exp(-lw*km)
+      if (sum(w) == zero) then
+         fkm = Neff_use - one
+      else
+         w = w / sum(w)
+         fkm = Neff_use - one / sum(w**2)
+      end if
+
+      ! Exit critera
+      if ( abs(fke-fks) < tol ) exit
+ 
+      ! New end points 
+      if ( fkm * fks > zero ) then
+        ks = km
+      else
+        ke = km
+      end if
+
+   end do
+
+   beta = km
+
+   ! Underflow errors can still lead to wrong result
+   w = exp( -lw*beta)
+   w = w / sum(w)
+   Neff_final = one / sum(w**2)
+   ! Target Neff is not always obtainable when multiple members have zero weights.
+   ! Set beta to max value when min value of 2 is not reached.
+   if (Neff_final < Neff_use - 1.0_r_single) then
+      beta = zero
+      write(*,*) 'Warning: setting beta to 0'
+      write(*,*) 'Neff:',Neff_final
+      write(*,*) 'min w:',minval(w)
+      write(*,*) 'iterations:',i
+   end if
+
+   ! Sanity check
+   if (Neff_use < Neff) then
+      write(*,*) ' Starting Neff: ',Neff_init,' Target Neff: ',Neff_use,'New Neff: ',Neff_final,'beta: ',beta,'iterations: ',i
+   end if
+
+else
+
+   beta = one
+
+end if
+
+
+end subroutine pf_regularization
+
+
+subroutine pf_regularization_minw(lw, minwt, ens_size, beta)
+!------------------------------------------------------------------------
+!
+!  Calculate regularization factors for particle filter: J. Poterjoy Jun. 2019
+! 
+
+integer,  intent(in)        :: ens_size
+real(r_single), intent(in)  :: lw(ens_size)
+real(r_double), intent(in)  :: minwt
+real(r_single), intent(out) :: beta
+real(r_single) :: ke, km, ks
+real(r_double) :: w(ens_size), ws, fke, fkm, fks, tol
+integer  :: i
+
+! Initial weights and minw
+w = exp(-lw)
+ws = sum(w)
+w = w/ws
+
+! Inflate if min normalized weight is smaller than threshold
+if ( ( minval(w) < minwt ) .or. ( ws == zero ) ) then
+
+   ! Initial start and end bounds
+   ks = zero
+   ke = one
+  
+   ! Apply bisection method to solve for k
+   tol = minwt
+   beta_search: do i = 1,1000 
+ 
+      ! Mid point
+      km = (ke + ks) / two
+  
+      ! Evaluate function at end points
+      w = exp(-lw*ks)
+      if (sum(w) == zero) then
+         fks = minwt
+      else
+         w = w / sum(w)
+         fks = minwt - minval(w)
+      end if
+
+      w = exp(-lw*ke)
+      w = w / sum(w)
+      fke = minwt - minval(w)
+
+      ! Evaluate function at mid points
+      w = exp(-lw*km)
+      w = w / sum(w)
+      fkm = minwt - minval(w)
+
+      ! Exit critera
+      if ( abs(fke-fks) < tol ) exit beta_search
+ 
+      ! New end points 
+      if ( fkm * fks > zero ) then
+        ks = km
+      else
+        ke = km
+      end if
+
+   end do beta_search
+
+   beta = km
+
+   w = exp(-lw*beta)
+   w = w / sum(w)
+
+   !Sanity check
+   !write(*,*) ' Target min w: ',minwt,'New min w: ',minval(w),'beta: ',beta,'iterations: ',i
+
+else
+
+   beta = one
+
+end if
+
+
+end subroutine pf_regularization_minw
+
+
+subroutine pf_sample(hx, w, ens_size, indx2)
+!------------------------------------------------------------------------
+!
+!  Perform sampling step of particle filter: J. Poterjoy Apr. 2017
+! 
+
+integer(i_kind),  intent(in)    :: ens_size
+real(r_single),   intent(in)    :: hx(ens_size)
+real(r_double),   intent(in)    :: w(ens_size)
+integer(i_kind),  intent(out)   :: indx2(ens_size)
+
+real(r_single) :: cw(0:ens_size), base, frac, r(ens_size)
+integer(i_kind)  :: i, j, indx1(ens_size), m, ind(ens_size)
+
+! Find sorting indices and sort weights
+!call random_number(r)
+!call quicksort(nanals, r, ind)
+!call quicksort(nanals, real(w), ind)
+call quicksort(nanals, hx, ind)
+
+! Perform systematic resampling
+cw(0) = zero
+do i = 1, ens_size
+   cw(i) = cw(i - 1) + w(ind(i))
+end do
+
+! Divide interval into ens_size parts and choose new particles
+! based on the interval they accumulate in
+base = one / ens_size / two
+
+j = 1
+do i = 1, ens_size
+
+   frac = base + (i - one) / real(ens_size)
+
+   ! Search in the cumulative range to see where frac falls
+   m = 0
+   do while (m == 0)
+      if(cw(j - 1) < frac .and. frac <= cw(j)) then         
+       indx1(i) = j
+       m = 1
+     else
+       j = j + 1
+     end if
+   end do
+
+end do
+
+! Unsort indices
+indx1 = ind(indx1)
+
+! If a particle is removed, it is replaced by a duplicated
+! particle. This is accomplished by looping through indx1
+! and flagging replicated indices with a zero, and
+! indicating their location in indx2
+do i = 1, ens_size
+  ! Search for first occurrence of i in indx1
+  m = 0
+  do j = 1, ens_size
+    if (indx1(j) == i) then
+      m = j
+      exit
+    end if
+  end do
+  if (m == 0) then
+    ! i is not in indx1: particle dropped
+    indx2(i) = 0
+  else
+    ! i appears in indx1: particle survives with same index
+    indx2(i) = i
+    ! Flag that occurrence in indx1 as used
+    indx1(m) = 0
+  end if
+end do
+
+! Replace the removed indices with duplicated ones
+do i = 1, ens_size
+
+  if (indx2(i) == 0) then
+    do m = 1,ens_size
+      if (indx1(m) /= 0) exit
+    end do
+    indx2(i) = indx1(m)
+    indx1(m) = 0
+  endif
+  
+end do
+
+end subroutine pf_sample
+
+
+subroutine pf_kddm_update(ens1, ens2, w, ens_size, pf_bwnorm)
+!------------------------------------------------------------------------
+!
+!  Apply kernel density distribution mapping method proposed by Seth McGinnis
+!  to map a sample of particles into posterior particles:  J. Poterjoy Apr. 2017
+! 
+
+integer(i_kind),  intent(in)  :: ens_size
+real(r_single),   intent(in)  :: ens2(ens_size),pf_bwnorm
+real(r_single),intent(inout)  :: ens1(ens_size)
+real(r_double),    intent(in) :: w(ens_size)
+integer(i_kind),  parameter   :: npoints = 1000
+integer                       :: i, j, m, ind(ens_size)
+real(r_single)                :: xd(npoints), cda(npoints), qf(ens_size), x(ens_size)
+real(r_single)                :: w2, w1, d, q
+
+! NOTE: Specification of npoints needs to consider bandwidth and range of domain
+!       for cdfs estimated during probability mapping
+
+! Use kernels to approximate quantiles and posterior cdf
+call pf_get_q_cda(ens1,ens2,ens_size,npoints,w,xd,qf,cda,pf_bwnorm)
+
+!! Sorting indices for quantiles
+call quicksort(ens_size, qf, ind)
+
+! Invert posterior cdf to find values at prior quantiles
+m = 1
+do i = 1,ens_size
+
+  ! Get index of sorted quantiles
+  j = ind(i)
+  q = qf(j)
+
+ ! Check if qf is on edge of domain 
+  if ( q <= cda(1) ) then
+    x(j) = xd(1)
+  else if ( q >= cda(npoints) ) then
+    x(j) = xd(npoints)
+  else 
+
+    ! Advance index for matching quantile in target cdf
+    do while (cda(m) < q )
+      m = m + 1
+    end do
+
+    ! Interpolate to get x
+    d = one / (cda(m) - cda(m-1))
+    if ( d > 1E-10_r_single ) then
+      w1 = ( cda(m) - q ) * d
+      w2 = ( q - cda(m-1) ) * d
+      x(j) = w1 * xd(m-1) + w2 * xd(m)
+    else
+      x(j) = xd(m)
+    end if
+
+  end if
+
+end do
+
+! Return remapped samples in x
+ens1 = x
+
+end subroutine pf_kddm_update
+
+
+subroutine pf_get_q_cda(ens1,ens2,ens_size,npoints,w,x,qf,cda,pf_bwnorm)
+!------------------------------------------------------------------------
+!
+! Gaussian kernel density estimation:  J. Poterjoy Apr. 2017
+! 
+! This subroutine returns prior quantiles and posterior cdf
+! estimated using Gaussian kernels.
+
+integer(i_kind),intent(in)    :: ens_size, npoints
+real(r_single), intent(in)    :: ens1(ens_size), ens2(ens_size), pf_bwnorm
+real(r_double), intent(in)    :: w(ens_size)
+real(r_single), intent(out)   :: x(npoints)
+real(r_single), intent(out)   :: qf(ens_size), cda(npoints)
+integer(i_kind)               :: i
+real(r_single)                :: bw, xmin, xmax, v2, range
+real(r_single)                :: ens3(ens_size)
+
+! Use Scott's rule to choose bandwidth, but allow for broadening
+v2 = sum(ens1)/ens_size
+ens3 = ens1 - v2
+v2 = sum( ens3 * ens3 ) / (ens_size - 1)
+bw = pf_bwnorm * sqrt(v2) * ens_size**(-one/5.0_r_single)
+
+! Domain for calculating posterior cdf
+xmin = min(minval(ens2),minval(ens1))
+xmax = max(maxval(ens2),maxval(ens1))
+range = (xmax-xmin)/(npoints-one)
+do i=1,npoints
+  x(i) = xmin + (i-one)*range
+end do
+
+! Estimate quantiles and cdfs by taking sum over Gaussian cdfs
+qf  = zero
+cda = zero
+bw = one / (sqrt(two)*bw)
+do i = 1,ens_size
+   ! Prior quantiles
+   qf = qf + ( one + erf( (ens1 - ens1(i) )*bw ) )
+   ! Posterior cdf
+   cda = cda + w(i) * ( one + erf( (x - ens2(i) )*bw ) )
+end do
+qf = qf / (two * ens_size)
+cda = cda / two
+
+end subroutine pf_get_q_cda
+
+
+SUBROUTINE pf_kddm_update2(xa, xo, w)
+    
+    ! --- Inputs/Outputs (1D for a single state element) ---
+    real(r_single), INTENT(INOUT) :: xa(nanals)
+    real(r_single), INTENT(IN)    :: xo(nanals)
+    real(r_double), INTENT(IN)    :: w(nanals)
+    
+    ! --- Local Variables ---
+    INTEGER :: j, k
+    INTEGER :: tmp_idx, sort_idx(nanals)
+    
+    real(r_double) :: mean_xo, variance, std_xo, bw_scale
+    real(r_double) :: Z, sum_erf, min_cdf, max_cdf, q_target, interp_w
+    real(r_double) :: tmp_val
+    
+    ! Working Arrays
+    real(r_double) :: xd(nanals), w_sort(nanals)
+    real(r_double) :: qf(nanals), cdfxa(nanals), qf_bounded(nanals)
+    real(r_double) :: xa_new(nanals), r_nanals, r_nanalsm1
+
+    r_nanals=one/float(nanals)
+    r_nanalsm1=one/float(nanals-1)
+    
+    ! 3. Calculate Standard Deviation for Bandwidth
+    variance = zero
+    mean_xo = sum(xo) * r_nanals
+    DO j = 1, nanals
+        variance = variance + (xo(j) - mean_xo)**2
+    END DO
+    variance = variance * r_nanalsm1 ! Unbiased estimator
+    std_xo = SQRT(MAX(variance, 1.0E-16_r_single)) 
+    
+    bw_scale = 1.0_r_single * SQRT(two) * std_xo * (nanals**(-0.2_r_single))    
+    bw_scale = MAX(bw_scale, 1.0E-12_r_single) ! Safety floor
+    bw_scale = one / bw_scale
+    
+    ! 4. Sort Particles and Weights (Insertion Sort for small Ne)
+    DO j = 1, nanals
+        xd(j) = xo(j)
+        sort_idx(j) = j
+    END DO
+    
+    DO j = 2, nanals
+        tmp_val = xd(j)
+        tmp_idx = sort_idx(j)
+        k = j - 1
+        DO WHILE (k >= 1)
+            IF (xd(k) <= tmp_val) EXIT
+            xd(k+1) = xd(k)
+            sort_idx(k+1) = sort_idx(k)
+            k = k - 1
+        END DO
+        xd(k+1) = tmp_val
+        sort_idx(k+1) = tmp_idx
+    END DO
+    
+    DO j = 1, nanals
+        w_sort(j) = w(sort_idx(j))
+    END DO
+    
+    ! 5. Calculate Prior Quantiles (qf)
+    DO j = 1, nanals
+        sum_erf = zero
+        DO k = 1, nanals
+            ! Z_prior = (xa_j - xa_k) / bw
+            Z = (xa(j) - xa(k)) * bw_scale
+            sum_erf = sum_erf + (Z / SQRT(1.0 + Z*Z))
+        END DO
+        qf(j) = 0.5_r_single + 0.5_r_single * (sum_erf * r_nanals)
+    END DO
+    
+    ! 6. Calculate Posterior CDF (cdfxa)
+    DO k = 1, nanals
+        sum_erf = zero
+        DO j = 1, nanals
+            ! Z_post = (xd_k - xd_j) / bw
+            Z = (xd(k) - xd(j)) * bw_scale
+            sum_erf = sum_erf + w_sort(j) * (Z / SQRT(one + Z*Z))
+        END DO
+        cdfxa(k) = 0.5_r_single + 0.5_r_single * sum_erf
+    END DO
+    
+    ! 7. Bound Quantiles
+    min_cdf = cdfxa(1)
+    max_cdf = cdfxa(nanals)
+    DO j = 1, nanals
+        qf_bounded(j) = MAX(min_cdf, MIN(max_cdf, qf(j)))
+    END DO
+    
+!    ! 8. Continuous Mapping (1D Linear Interpolation)
+!    DO j = 1, nanals
+!        q_target = qf_bounded(j)
+!        
+!        ! Catch bounds explicitly
+!        IF (q_target <= cdfxa(1)) THEN
+!            xa_new(j) = xd(1)
+!        ELSE IF (q_target >= cdfxa(nanals)) THEN
+!            xa_new(j) = xd(nanals)
+!        ELSE
+!            ! Search interval
+!            DO k = 1, nanals - 1
+!                IF (q_target >= cdfxa(k) .AND. q_target <= cdfxa(k+1)) THEN
+!                    ! Protect against divide-by-zero if CDF is totally flat
+!                    IF (cdfxa(k+1) > cdfxa(k)) THEN
+!                        interp_w = (q_target - cdfxa(k)) / (cdfxa(k+1) - cdfxa(k))
+!                    ELSE
+!                        interp_w = zero
+!                    END IF
+!                    xa_new(j) = xd(k) + interp_w * (xd(k+1) - xd(k))
+!                    EXIT
+!                END IF
+!            END DO
+!        END IF
+!    END DO
+
+    ! Continuous Mapping with Deterministic Extrapolation
+    DO j = 1, nanals
+        q_target = qf(j) ! Notice: Use raw qf(j), NOT the hard-bounded version
+
+        IF (q_target <= cdfxa(1)) THEN
+            ! Extrapolate using the slope between the first two sorted particles
+            IF (cdfxa(2) > cdfxa(1)) THEN
+                interp_w = (q_target - cdfxa(1)) / (cdfxa(2) - cdfxa(1))
+                xa_new(j) = xd(1) + interp_w * (xd(2) - xd(1))
+            ELSE
+                xa_new(j) = xd(1)
+            END IF
+
+        ELSE IF (q_target >= cdfxa(nanals)) THEN
+            ! Extrapolate using the slope between the last two sorted particles
+            IF (cdfxa(nanals) > cdfxa(nanals-1)) THEN
+                interp_w = (q_target - cdfxa(nanals-1)) / (cdfxa(nanals) - cdfxa(nanals-1))
+                xa_new(j) = xd(nanals-1) + interp_w * (xd(nanals) - xd(nanals-1))
+            ELSE
+                xa_new(j) = xd(nanals)
+            END IF
+
+        ELSE
+            ! Standard Interpolation (Inside the bounds)
+            DO k = 1, nanals - 1
+                IF (q_target >= cdfxa(k) .AND. q_target <= cdfxa(k+1)) THEN
+                    IF (cdfxa(k+1) > cdfxa(k)) THEN
+                        interp_w = (q_target - cdfxa(k)) / (cdfxa(k+1) - cdfxa(k))
+                    ELSE
+                        interp_w = zero
+                    END IF
+                    xa_new(j) = xd(k) + interp_w * (xd(k+1) - xd(k))
+                    EXIT
+                END IF
+            END DO
+        END IF
+    END DO
+
+    ! 9. Update final array for the current state element
+    DO j = 1, nanals
+        xa(j) = xa_new(j)
+    END DO
+    
+END SUBROUTINE pf_kddm_update2
+
+
+end module pf
