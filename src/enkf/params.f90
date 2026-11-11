@@ -285,6 +285,11 @@ integer(i_kind),public :: pf_minw = 0
 !   analysis time + task + 100*pf_seed, set once per run).
 integer(i_kind),public :: pf_resample = 0
 integer(i_kind),public :: pf_seed = 0
+! pf_sample_weights: weights the resampling at an ob (batch of co-located obs)
+!   draws from: 0 the batch's own likelihood (default), 1 the tempered
+!   accumulated obs-space weights of the ob including the batch's likelihood,
+!   resampling only if their Neff < 0.98 nanals (DART assim_tools_mod.pf.f90 1360)
+integer(i_kind),public :: pf_sample_weights = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -328,7 +333,7 @@ namelist /ozobs_enkf/sattypes_oz
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
-                   pf_resample,pf_seed
+                   pf_resample,pf_seed,pf_sample_weights
 
 contains
 
