@@ -76,7 +76,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
-                  datestring, pf_resample, pf_seed,&
+                  datestring, pf_resample, pf_seed, pf_sample_weights,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -138,6 +138,10 @@ integer(i_kind) nloc
 integer(i_kind), allocatable, dimension(:) :: rflag
 integer(i_kind), allocatable, dimension(:,:) :: idx_loc, idx_all
 integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
+! pf_sample_weights = 1: loop positions of the batches this task resamples
+! (the decision is the owner's), exchanged to set rflag on all tasks
+integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
+logical newloc
 ! pf_profile timers (per inner pass) and pf_diag sums
 integer(i_kind), parameter :: ntp = 13
 character(len=6), parameter :: tpname(ntp) = (/ 'wts   ','wgath ','order ','samp  ','sxch  ', &
@@ -203,6 +207,7 @@ allocate(colpos(nobstot),iskip_g(nobstot))
 allocate(hwop_loc(nanals,max(1,numobsperproc(nproc+1))),iskip_loc(max(1,numobsperproc(nproc+1))))
 allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
 allocate(rflag(nobstot),idx_loc(nanals,max(1,numobsperproc(nproc+1))))
+allocate(pos_loc(max(1,numobsperproc(nproc+1))))
 allocate(rcounts(numproc),rdispls(numproc),rused(numproc),icounts(numproc),idispls(numproc))
 do np=1,numproc
   ocounts(np) = numobsperproc(np)
@@ -448,6 +453,7 @@ temperingloop: do outniter=1,maxoutiter
       rflag = 0
       rcounts = 0
       nloc = 0
+      newloc = .true.
       prepass: do nobx=1,nobstot
         nob = indxassim(nobx)
         if ( iskip(nob) == 1 ) cycle prepass
@@ -461,6 +467,96 @@ temperingloop: do outniter=1,maxoutiter
         if ( rnear .lt. taper_thresh ) cycle prepass
         hw = exp(-hw)
         hw = hw / sum(hw)
+
+        if (pf_sample_weights == 1) then
+
+          ! DART sampling weights (assim_tools_mod.pf.f90 1356-1371): the owner
+          ! resamples from the ob's tempered accumulated obs-space weights,
+          ! including the batch likelihood with localization 1, when their
+          ! Neff < 0.98 nanals. hwo is the owner's running sum of the update
+          ! pass, accumulated here without the updates (as obs_update below).
+          npob = iprocob(nob)
+          if (nproc == npob) then
+            nob1 = indxob_chunk(nob)
+            w2 = ( real(hwo(1:nanals,nob1),r_double) - log(real(nanals,r_double)*hw + wepsilon) ) &
+                 * beta_y(nob1)
+            w2 = w2 - minval(w2)
+            w2 = exp(-w2)
+            w2 = w2 / sum(w2)
+            if (one < 0.98_r_double*nanals*sum(w2*w2) ) then
+              nloc = nloc + 1
+              pos_loc(nloc) = nobx
+              if (pf_resample == 1) then
+                call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
+              else
+                call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+              end if
+            end if
+          end if
+
+          ! Running obs-space weights of this task's obs close to the batch
+          ! (the close list and arithmetic of obsloop/obs_update below)
+          wt = float(nanals)*hw - one
+          corrsqr = corrlengthsq(nob)
+          corrlengthinv=one/corrsqr
+          lnsiglinv=one/lnsigl(nob)
+          obtimelinv=one/obtimel(nob)
+          if ( newloc .or. &
+              abs(obloclat(nob)-obloclat(nobm)) .gt. taper_thresh .or. &
+              abs(obloclon(nob)-obloclon(nobm)) .gt. taper_thresh .or. &
+              abs(corrlengthsq(nob)-corrlengthsq(nobm)) .gt. taper_thresh) then
+            newloc = .false.
+            nobm=nob
+            nf = 0
+            if (kdobs) then
+               call kdtree2_r_nearest(tp=kdtree_obs,qv=obloc(:,nob),r2=corrsqr,&
+                   nfound=nf,nalloc=numobsperproc(nproc+1),results=sresults2)
+            else
+              do nob1=1,numobsperproc(nproc+1)
+                r = sum( (obloc(:,nob)-obloc_chunk(:,nob1))**2, 1 )
+                if (r < corrsqr) then
+                  nf = nf + 1
+                  sresults2(nf)%idx = nob1
+                  sresults2(nf)%dis = r
+                end if
+              end do
+            end if
+            do nob1=1,nf
+              nob2 = sresults2(nob1)%idx
+              if (univaroz .and. obtype(nob)(1:3) .eq. ' oz' .and. obtype(indxproc_obs(nproc+1,nob2))(1:3) .ne. ' oz') then
+                 taper_disob(nob1) = 0.0_r_single
+              else
+                 dist = sqrt(sresults2(nob1)%dis*corrlengthinv)
+                 taper_disob(nob1) = taper(dist)
+              endif
+            end do
+          end if
+!$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,wn,ws)
+          pre_obs: do nob1=1,nf
+            nob2 = sresults2(nob1)%idx
+            lnsig = abs(oblnp(nob)-oblnp_chunk(nob2))
+            ws = beta_y(nob2)
+            if ( ws .lt. taper_thresh ) cycle pre_obs
+            if (lnsig .lt. lnsigl(nob) .and. taper_disob(nob1) .gt. zero) then
+              obt = abs(obtime(nob)-obtime_chunk(nob2))
+              if (obt .lt. obtimel(nob)) then
+                taper_coeff = taper_disob(nob1)*taper(lnsig*lnsiglinv)*taper(obt*obtimelinv)*pf_alpha
+                if ( taper_coeff .gt. taper_thresh ) then
+                  wn = log( wt*taper_coeff + one + wepsilon)
+                  wn = hwo(1:nanals,nob2) - wn
+                  wn = wn - minval(wn)
+                  hwo(1:nanals,nob2) = wn
+                end if
+              end if
+            end if
+          end do pre_obs
+!$omp end parallel do
+
+          hw = zero
+          cycle prepass
+
+        end if
+
         if (one < 0.99_r_single*nanals*sum(hw*hw) ) then
           npob = iprocob(nob)
           rflag(nobx) = 1
@@ -479,6 +575,13 @@ temperingloop: do outniter=1,maxoutiter
         hw = zero
       end do prepass
       hw = zero
+      if (pf_sample_weights == 1) then
+        ! the update pass accumulates hwo again (with the updates)
+        hwo = zero
+        nobm = 1
+        ! numbers of resampled batches per owner
+        call mpi_allgather(nloc,1,mpi_integer,rcounts,1,mpi_integer,mpi_comm_world,ierr)
+      end if
       do np=1,numproc
         if (np == 1) then
           rdispls(np) = 0
@@ -488,6 +591,16 @@ temperingloop: do outniter=1,maxoutiter
         icounts(np) = rcounts(np)*nanals
         idispls(np) = rdispls(np)*nanals
       end do
+      if (pf_sample_weights == 1) then
+        ! loop positions of the resampled batches, in owner order
+        allocate(pos_all(max(1,rdispls(numproc)+rcounts(numproc))))
+        call mpi_allgatherv(pos_loc,rcounts(nproc+1),mpi_integer, &
+                            pos_all,rcounts,rdispls,mpi_integer,mpi_comm_world,ierr)
+        do n=1,rdispls(numproc)+rcounts(numproc)
+          rflag(pos_all(n)) = 1
+        end do
+        deallocate(pos_all)
+      end if
       tp(4) = mpi_wtime() - tq
       tq = mpi_wtime()
       allocate(idx_all(nanals,max(1,rdispls(numproc)+rcounts(numproc))))
@@ -1304,7 +1417,7 @@ deallocate(wo)
 deallocate(hwo)
 deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
-deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls)
+deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc)
 
 ! these allocated in loadbal, no longer needed
 if (min_res == 0.0) then
