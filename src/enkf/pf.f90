@@ -80,12 +80,13 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
                   iseed_perturbed_obs, frac_neff, pf_alpha, pf_kddm, pf_bwnorm, &
-                  min_res, max_iter, taperanalperts
+                  min_res, max_iter, taperanalperts, pf_beta_solver
 use radinfo, only: npred,nusis,nuchan,jpch_rad,predx
 use radbias, only: apply_biascorr, update_biascorr
 use gridinfo, only: nlevs_pres, taper_vert
 use sorting, only: quicksort, isort
 use mpeu_util, only: getindex
+use pf_tools, only: dart_pf_regularization => pf_regularization
 
 implicit none
 
@@ -151,6 +152,7 @@ character(10) :: time
 character(255) :: msgstring
 real(r_single) :: ens_var, ens_mean, em, ev
 real(r_double) :: hw(nanals), w2(nanals), wt(nanals)
+real(r_double) :: bd
 real(r_single) :: wn(nanals), ws, taper_coeff, taper_thresh
 real(r_single) :: d(nanals), rnear
 real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals)
@@ -874,13 +876,18 @@ temperingloop: do outniter=1,maxoutiter
         write(6,*) 'Calculating obs space regularization factors'
       end if
 
-!$omp parallel do schedule(dynamic,1) private(nob1,ws)
+!$omp parallel do schedule(dynamic,1) private(nob1,ws,bd)
       
       do nob1=1,numobsperproc(nproc+1)
 
         if ( res_y(nob1) > taper_thresh ) then
 
-          call pf_regularization(hwo(:,nob1), nanals, neff, ws)
+          if (pf_beta_solver == 1) then
+            call dart_pf_regularization(real(hwo(:,nob1),r_double), nanals, real(neff,r_double), bd)
+            ws = real(bd,r_single)
+          else
+            call pf_regularization(hwo(:,nob1), nanals, neff, ws)
+          end if
 
           ! Track residual of beta factors
           if (res_y(nob1) - ws < taper_thresh) then
@@ -914,7 +921,7 @@ temperingloop: do outniter=1,maxoutiter
         write(6,*) 'Calculating state space regularization factors'
       end if
 
-!$omp parallel do schedule(dynamic,1) private(nb,nn,i,ws)
+!$omp parallel do schedule(dynamic,1) private(nb,nn,i,ws,bd)
 
       do i=1,npts_max
         do nn=1,nlevs_pres
@@ -922,7 +929,12 @@ temperingloop: do outniter=1,maxoutiter
 
             if ( res_x(i,nn,nb) > taper_thresh ) then
 
-              call pf_regularization(wo(:,i,nn,nb), nanals, neff, ws)
+              if (pf_beta_solver == 1) then
+                call dart_pf_regularization(real(wo(:,i,nn,nb),r_double), nanals, real(neff,r_double), bd)
+                ws = real(bd,r_single)
+              else
+                call pf_regularization(wo(:,i,nn,nb), nanals, neff, ws)
+              end if
 
               ! Track residual of beta factors
               if (res_x(i,nn,nb) - ws < taper_thresh) then
