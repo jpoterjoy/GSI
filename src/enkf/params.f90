@@ -309,6 +309,9 @@ integer(i_kind),public :: pf_qm_moments = 2
 !   spread of the current particles). pf_kddm = 2 always uses the DART routine.
 integer(i_kind),public :: pf_kddm_all = 1
 integer(i_kind),public :: pf_kddm_dart = 0
+! pf_obs_order: 0 quicksort on sum(obloc**2) (= 1 up to roundoff, so an
+!   arbitrary order; default), 1 read-in order (stable). Skipped obs go last.
+integer(i_kind),public :: pf_obs_order = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -353,7 +356,8 @@ namelist /ozobs_enkf/sattypes_oz
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
-                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart
+                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
+                   pf_obs_order
 
 contains
 

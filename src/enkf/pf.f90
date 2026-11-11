@@ -77,7 +77,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
-                  pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart,&
+                  pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -434,7 +434,22 @@ temperingloop: do outniter=1,maxoutiter
     tq = mpi_wtime()
     
     ! Choose assimilation order 
-    if (niter == 1) then
+    if (niter == 1 .and. pf_obs_order == 1) then
+      ! read-in order (stable), skipped obs last
+      n = 0
+      do nob=1,nobstot
+        if (iskip(nob) .ne. 1) then
+          n = n + 1
+          indxassim(n) = nob
+        end if
+      end do
+      do nob=1,nobstot
+        if (iskip(nob) .eq. 1) then
+          n = n + 1
+          indxassim(n) = nob
+        end if
+      end do
+    else if (niter == 1) then
       do nob=1,nobstot
         if (iskip(nob) .eq. 1) then
           buffertmp(nob) = 99999999.0_r_single
