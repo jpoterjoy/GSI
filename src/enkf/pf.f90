@@ -75,7 +75,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   oberrvar_orig, probgrosserr, prpgerr,&
                   corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
 use constants, only: pi, one, zero, two
-use params, only: sprd_tol, datapath, nanals,&
+use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -131,6 +131,14 @@ integer(i_kind) nloc
 integer(i_kind), allocatable, dimension(:) :: rflag
 integer(i_kind), allocatable, dimension(:,:) :: idx_loc, idx_all
 integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
+! pf_profile timers (per inner pass) and pf_diag sums
+integer(i_kind), parameter :: ntp = 13
+character(len=6), parameter :: tpname(ntp) = (/ 'wts   ','wgath ','order ','samp  ','sxch  ', &
+     'batch ','kd    ','state ','obs   ','reg   ','kddm  ','oa    ','pass  ' /)
+real(r_double) :: tp(ntp), tpmax(ntp), tpsum(ntp), tq, tw_wts, tw_gath, tcall
+real(r_double) :: dg(16), dgs(16), dgm(2), dgmx(2), wd(nanals)
+logical, allocatable, dimension(:,:,:) :: actx
+logical, allocatable, dimension(:) :: acty
 ! kd-tree search results
 type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
 integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
@@ -160,6 +168,8 @@ real(r_single),allocatable, dimension(:,:,:) :: ensmean_chunk_prior_temp
 real(r_single) normdepart, pnge, width
 
 allocate(ensmean_chunk_prior_temp(npts_max,ncdim,nbackgrounds))
+
+tcall = mpi_wtime()
 
 ! allocate temporary arrays.
 allocate(anal_obchunk(nanals,nobs_max))
@@ -322,6 +332,7 @@ temperingloop: do outniter=1,maxoutiter
 
   ! Each task calculates -log(importance weights) and the skip flag for the
   ! obs it owns (same arithmetic as the former per-ob broadcast loop) ...
+  tq = mpi_wtime()
   do nob1=1,numobsperproc(nproc+1)
 
     nob = indxproc_obs(nproc+1,nob1)
@@ -343,6 +354,9 @@ temperingloop: do outniter=1,maxoutiter
 
   end do
 
+  tw_wts = mpi_wtime() - tq
+  tq = mpi_wtime()
+
   ! ... and everyone gets copies of all of them in one exchange
   call mpi_allgatherv(hwop_loc,wcounts(nproc+1),mpi_real4, &
                       hwop,wcounts,wdispls,mpi_real4,mpi_comm_world,ierr)
@@ -351,6 +365,7 @@ temperingloop: do outniter=1,maxoutiter
   do nob=1,nobstot
     iskip(nob) = iskip_g(colpos(nob))
   end do
+  tw_gath = mpi_wtime() - tq
 
   ! First iteration caclulates beta coefficients for preventing weight collapse.
   ! Second iteration performs regularized update 
@@ -376,6 +391,12 @@ temperingloop: do outniter=1,maxoutiter
     t5 = zero
     t6 = zero
     tbegin = mpi_wtime()
+    tp = zero
+    if (niter == 1) then
+      tp(1) = tw_wts
+      tp(2) = tw_gath
+    end if
+    tq = mpi_wtime()
     
     ! Choose assimilation order 
     if (niter == 1) then
@@ -388,6 +409,7 @@ temperingloop: do outniter=1,maxoutiter
       end do
       call quicksort(nobstot, buffertmp, indxassim)
     endif
+    tp(3) = mpi_wtime() - tq
   
     ! Reset obs and state-space weights each inner iteration
     hwo = zero
@@ -400,6 +422,7 @@ temperingloop: do outniter=1,maxoutiter
     ! anal_obchunk_prior, so all index sets can be drawn before the pass. This
     ! loop repeats the batching of obsloop below statement for statement.
     if (niter == 2) then
+      tq = mpi_wtime()
       rflag = 0
       rcounts = 0
       nloc = 0
@@ -439,10 +462,13 @@ temperingloop: do outniter=1,maxoutiter
         icounts(np) = rcounts(np)*nanals
         idispls(np) = rdispls(np)*nanals
       end do
+      tp(4) = mpi_wtime() - tq
+      tq = mpi_wtime()
       allocate(idx_all(nanals,max(1,rdispls(numproc)+rcounts(numproc))))
       call mpi_allgatherv(idx_loc,icounts(nproc+1),mpi_integer, &
                           idx_all,icounts,idispls,mpi_integer,mpi_comm_world,ierr)
       rused = 0
+      tp(5) = mpi_wtime() - tq
     end if
 
     ! Loop over obs that have not been rejected or skipped
@@ -808,6 +834,41 @@ temperingloop: do outniter=1,maxoutiter
 
     if (niter == 1) then
 
+      tq = mpi_wtime()
+
+      ! pf_diag: active (non-zero residual) variables and their untempered
+      ! Neff before the residuals are updated (print only)
+      if (pf_diag) then
+        dg = zero
+        allocate(actx(npts_max,nlevs_pres,nbackgrounds),acty(nobs_max))
+        actx = .false.
+        acty = .false.
+        do nb=1,nbackgrounds
+          do nn=1,nlevs_pres
+            do i=1,numptsperproc(nproc+1)
+              dg(1) = dg(1) + one
+              if ( res_x(i,nn,nb) > taper_thresh ) then
+                actx(i,nn,nb) = .true.
+                dg(2) = dg(2) + one
+                wd = exp(-real(wo(1:nanals,i,nn,nb),r_double))
+                wd = wd / sum(wd)
+                dg(5) = dg(5) + one / (sum(wd*wd)*nanals)
+              end if
+            end do
+          end do
+        end do
+        do nob1=1,numobsperproc(nproc+1)
+          dg(8) = dg(8) + one
+          if ( res_y(nob1) > taper_thresh ) then
+            acty(nob1) = .true.
+            dg(9) = dg(9) + one
+            wd = exp(-real(hwo(1:nanals,nob1),r_double))
+            wd = wd / sum(wd)
+            dg(12) = dg(12) + one / (sum(wd*wd)*nanals)
+          end if
+        end do
+      end if
+
       ! Calculate regularization terms
       if (nproc == 0) then
         write(6,*) 'Calculating obs space regularization factors'
@@ -884,6 +945,53 @@ temperingloop: do outniter=1,maxoutiter
       if (nproc .eq. 0) write(*,*) 'Current max residual:',max_res
 !      if (nproc .eq. 0) write(*,*) 'hwo(1,:):',hwo(1,:)
 !      if (nproc .eq. 0) write(*,*) 'beta_y:',beta_y
+
+      ! pf_diag: beta statistics of the active variables, residuals after this
+      ! pass. State "variables" are (grid point, pressure level, time) weight
+      ! columns shared by all variables on that level.
+      if (pf_diag) then
+        dgm = zero
+        do nb=1,nbackgrounds
+          do nn=1,nlevs_pres
+            do i=1,numptsperproc(nproc+1)
+              if (actx(i,nn,nb)) then
+                dg(3) = dg(3) + beta_x(i,nn,nb)
+                if (beta_x(i,nn,nb) < one) dg(4) = dg(4) + one
+                if (beta_x(i,nn,nb) <= zero) dg(15) = dg(15) + one
+              end if
+              if ( res_x(i,nn,nb) <= taper_thresh ) dg(6) = dg(6) + one
+              dg(7) = dg(7) + res_x(i,nn,nb)
+              dgm(1) = max(dgm(1), real(res_x(i,nn,nb),r_double))
+            end do
+          end do
+        end do
+        do nob1=1,numobsperproc(nproc+1)
+          if (acty(nob1)) then
+            dg(10) = dg(10) + beta_y(nob1)
+            if (beta_y(nob1) < one) dg(11) = dg(11) + one
+            if (beta_y(nob1) <= zero) dg(16) = dg(16) + one
+          end if
+          if ( res_y(nob1) <= taper_thresh ) dg(13) = dg(13) + one
+          dg(14) = dg(14) + res_y(nob1)
+          dgm(2) = max(dgm(2), real(res_y(nob1),r_double))
+        end do
+        deallocate(actx,acty)
+        call mpi_allreduce(dg,dgs,16,mpi_real8,mpi_sum,mpi_comm_world,ierr)
+        call mpi_allreduce(dgm,dgmx,2,mpi_real8,mpi_max,mpi_comm_world,ierr)
+        if (nproc == 0) then
+          if (outniter == 1) write(6,'(a)') ' PFDIAG columns: n, n_active (residual > 0 at start of pass; the others are'// &
+               ' skipped), mean beta, frac beta<1, mean untempered Neff/Ne, n beta=0 (skipped in'// &
+               ' update pass), then after this pass: n finished, mean residual, max residual'
+          write(6,'(a,i3,a,2(1x,i9),3(1x,f9.6),2(1x,i9),2(1x,f9.6))') ' PFDIAG it',outniter,' state', &
+               nint(dgs(1)),nint(dgs(2)),dgs(3)/max(dgs(2),one),dgs(4)/max(dgs(2),one), &
+               dgs(5)/max(dgs(2),one),nint(dgs(15)),nint(dgs(6)),dgs(7)/max(dgs(1),one),dgmx(1)
+          write(6,'(a,i3,a,2(1x,i9),3(1x,f9.6),2(1x,i9),2(1x,f9.6))') ' PFDIAG it',outniter,' obs  ', &
+               nint(dgs(8)),nint(dgs(9)),dgs(10)/max(dgs(9),one),dgs(11)/max(dgs(9),one), &
+               dgs(12)/max(dgs(9),one),nint(dgs(16)),nint(dgs(13)),dgs(14)/max(dgs(8),one),dgmx(2)
+        end if
+      end if
+
+      tp(10) = mpi_wtime() - tq
       
     end if  ! first iteration
     
@@ -897,6 +1005,8 @@ temperingloop: do outniter=1,maxoutiter
   
     ! Additional corrections to state variables using KDDM
     if (pf_kddm > 0 .and. lastiter) then
+
+      tq = mpi_wtime()
 
       if (nproc .eq. 0) then
         call date_and_time( date, time )
@@ -976,6 +1086,8 @@ temperingloop: do outniter=1,maxoutiter
         write(6,'(A)') trim(msgstring)
       endif
 
+      tp(11) = mpi_wtime() - tq
+
     endif ! KDDM step
 
     t6 = t6 + mpi_wtime() - t1
@@ -1005,6 +1117,7 @@ temperingloop: do outniter=1,maxoutiter
     8003  format(i2,1x,a14,1x,i5,1x,a3,9(f7.2,1x))
 
     t1 = mpi_wtime()
+    tq = t1
 
     ! distribute the O-A stats to all processors.
     buffertmp=zero
@@ -1036,6 +1149,27 @@ temperingloop: do outniter=1,maxoutiter
     call mpi_allreduce(buffertmp,obsprd_post,nobstot,mpi_real4,mpi_sum,mpi_comm_world,ierr)
 
     if (nproc == 0) print *,'time to broadcast obsprd_post = ',mpi_wtime()-t1
+    tp(12) = mpi_wtime() - tq
+
+    ! pf_profile: max (and mean) over tasks of the times of this pass (print only).
+    ! state/obs = weight accumulation + merges (pass 1 has no merges); in the
+    ! update pass tasks run through the obs loop unsynchronized, so load imbalance
+    ! shows up as waiting in oa.
+    if (pf_profile) then
+      tp(6) = t2
+      tp(7) = t3
+      tp(8) = t4
+      tp(9) = t5
+      tp(13) = mpi_wtime() - tbegin + tp(1) + tp(2)
+      call mpi_allreduce(tp,tpmax,ntp,mpi_real8,mpi_max,mpi_comm_world,ierr)
+      call mpi_allreduce(tp,tpsum,ntp,mpi_real8,mpi_sum,mpi_comm_world,ierr)
+      if (nproc == 0) then
+        if (outniter == 1 .and. niter == 1) write(6,'(a,13(1x,a7))') ' PFPROF it pass      ', &
+             (tpname(n),n=1,ntp)
+        write(6,'(a,i3,1x,i2,a,13(1x,f7.2))') ' PFPROF',outniter,niter,' max  ',tpmax
+        write(6,'(a,i3,1x,i2,a,13(1x,f7.2))') ' PFPROF',outniter,niter,' mean ',tpsum/numproc
+      end if
+    end if
     
     ! print innovation statistics for posterior on root task.
     if (nproc == 0 .and. niter == 2) then
@@ -1140,6 +1274,13 @@ if (min_res == 0.0) then
 end if
 deallocate(sresults1,sresults2)
 deallocate(indxassim,buffertmp)
+
+if (pf_profile) then
+  tq = mpi_wtime() - tcall
+  call mpi_allreduce(tq,tpmax(1),1,mpi_real8,mpi_max,mpi_comm_world,ierr)
+  if (nproc == 0) write(6,'(a,f9.2,a,i3)') ' PFPROF pf_update call: max over tasks (s) ', &
+       tpmax(1),'  outer iterations used ',min(outniter,maxoutiter)
+end if
 
 end subroutine pf_update
 
