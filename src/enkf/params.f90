@@ -290,6 +290,10 @@ integer(i_kind),public :: pf_seed = 0
 !   accumulated obs-space weights of the ob including the batch's likelihood,
 !   resampling only if their Neff < 0.98 nanals (DART assim_tools_mod.pf.f90 1360)
 integer(i_kind),public :: pf_sample_weights = 0
+! pf_skip_neff: an ob whose own likelihood has Neff > pf_skip_neff*nanals is
+!   skipped in a tempering iteration (default 0.99); >= 1 turns the skip off
+!   (DART never skips an ob's weights)
+real(r_single),public  :: pf_skip_neff = 0.99
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -333,7 +337,7 @@ namelist /ozobs_enkf/sattypes_oz
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
-                   pf_resample,pf_seed,pf_sample_weights
+                   pf_resample,pf_seed,pf_sample_weights,pf_skip_neff
 
 contains
 
