@@ -276,6 +276,9 @@ integer(i_kind),public :: pf_qm_moments = 2
 ! S2 options (DART LPF numerics, see pf_tools.f90); the defaults reproduce v1.
 ! pf_beta_solver: 0 bisection (default), 1 safeguarded Newton (DART pf_regularization)
 integer(i_kind),public :: pf_beta_solver = 0
+! pf_minw: 0 off (default), 1 temper each ob's likelihood so its smallest
+!   normalized weight is at least 1e-15/nanals (DART pf_regularization_minw)
+integer(i_kind),public :: pf_minw = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -318,7 +321,7 @@ namelist /ozobs_enkf/sattypes_oz
 
 ! local_pf namelist
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
-                   pf_profile,pf_diag,pf_beta_solver
+                   pf_profile,pf_diag,pf_beta_solver,pf_minw
 
 contains
 
