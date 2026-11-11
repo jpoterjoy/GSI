@@ -901,8 +901,11 @@ temperingloop: do outniter=1,maxoutiter
 
 !$omp end parallel do
 
-      ! Find global max residual
-      max_res = maxval(res_y)
+      ! Find global max residual over the real obs only: res_y is padded to
+      ! nobs_max and the padded entries stay at 1 - min_res. As in DART, the
+      ! tempering stops on the obs-space residuals (state residuals are not tested).
+      max_res = zero
+      if (numobsperproc(nproc+1) > 0) max_res = maxval(res_y(1:numobsperproc(nproc+1)))
       call mpi_allreduce(max_res,ws,1,mpi_real4,mpi_max,mpi_comm_world,ierr)
       max_res = ws
 
