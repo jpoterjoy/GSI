@@ -301,6 +301,14 @@ real(r_single),public  :: pf_skip_neff = 0.99
 integer(i_kind),public :: pf_merge = 0
 integer(i_kind),public :: pf_nmoments = 2
 integer(i_kind),public :: pf_qm_moments = 2
+! KDDM (pf_kddm 0 off, 1 extrapolated, 2 bounded). pf_kddm_all: 1 every
+!   weighted variable (default), 0 only where the posterior leaves the prior
+!   range (DART trigger). pf_kddm_dart: 0 the v1 routine (pf_kddm 1 only;
+!   bandwidth factor 1 times the prior spread; pf_bwnorm ignored; default),
+!   1 the DART routine (pf_tools pf_kddm_update: bandwidth pf_bwnorm times the
+!   spread of the current particles). pf_kddm = 2 always uses the DART routine.
+integer(i_kind),public :: pf_kddm_all = 1
+integer(i_kind),public :: pf_kddm_dart = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -345,7 +353,7 @@ namelist /ozobs_enkf/sattypes_oz
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
-                   pf_merge,pf_nmoments,pf_qm_moments
+                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart
 
 contains
 
