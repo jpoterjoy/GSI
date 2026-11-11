@@ -6,6 +6,7 @@ list(APPEND EnKF_SRC_srcs
   covlocal.f90
   enkf.f90
   pf.f90
+  pf_tools.f90
   enkf_obs_sensitivity.f90
   enkf_obsmod.f90
   expand_ens.f90
