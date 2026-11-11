@@ -117,6 +117,12 @@ real(r_single) r
 integer(i_kind), allocatable, dimension(:) :: indxassim,iskip
 real(r_single), allocatable, dimension(:) :: taper_disob,taper_disgrd
 integer(i_kind) ierr
+! Gathered owner weights: hwop columns are stored in task order (all obs of task 0,
+! then task 1, ...); colpos(nob) is the column of global ob nob.
+integer(i_kind) np, nobl
+integer(i_kind), allocatable, dimension(:) :: colpos, iskip_loc, iskip_g
+integer, allocatable, dimension(:) :: ocounts, odispls, wcounts, wdispls
+real(r_single), allocatable, dimension(:,:) :: hwop_loc
 ! kd-tree search results
 type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
 integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
@@ -165,6 +171,24 @@ allocate(hwo(nanals,nobs_max),beta_y(nobs_max))
 allocate(hwop(nanals,nobstot))
 allocate(res_y(nobs_max))
 allocate(res_x(npts_max,nlevs_pres,nbackgrounds))
+
+! Layout of the gathered owner weights (fixed for the whole call)
+allocate(colpos(nobstot),iskip_g(nobstot))
+allocate(hwop_loc(nanals,max(1,numobsperproc(nproc+1))),iskip_loc(max(1,numobsperproc(nproc+1))))
+allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
+do np=1,numproc
+  ocounts(np) = numobsperproc(np)
+  if (np == 1) then
+    odispls(np) = 0
+  else
+    odispls(np) = odispls(np-1) + ocounts(np-1)
+  end if
+  wcounts(np) = ocounts(np)*nanals
+  wdispls(np) = odispls(np)*nanals
+  do nobl=1,numobsperproc(np)
+    colpos(indxproc_obs(np,nobl)) = odispls(np) + nobl
+  end do
+end do
 
 ! define a few frequently used parameters
 r_nanals=one/float(nanals)
@@ -275,49 +299,49 @@ temperingloop: do outniter=1,maxoutiter
   ensmean_chunk_prior_temp = ensmean_chunk
   ensmean_obchunk_prior = ensmean_obchunk
 
-  ! Reset regularization and importance weights each outer iteration
+  ! Reset regularization weights each outer iteration (hwop is fully
+  ! overwritten by the gather below)
   beta_x = one
   beta_y = one
-  hwop = zero
-  
+
   if (nproc .eq. 0) then
     write(msgstring, '(A,I3,A,I3)') &
                       '   Performing outer PF iteration number ',outniter,' of ',maxoutiter
     write(6,'(A)') trim(msgstring)
   end if
 
-  do nob=1,nobstot
+  ! Each task calculates -log(importance weights) and the skip flag for the
+  ! obs it owns (same arithmetic as the former per-ob broadcast loop) ...
+  do nob1=1,numobsperproc(nproc+1)
 
-    ! Current ob and the task owning its prior
-    npob = iprocob(nob)
-
-    ! Owner calculates importance weights for given ob
-    if (nproc == npob) then
-      nob1 = indxob_chunk(nob)
-      d = ( ob(nob) - ( anal_obchunk_prior(1:nanals,nob1) + ensmean_obchunk_prior(nob1)) )
-      d = d*d*oberrvaruse(nob)
-      d = d - minval(d)
-      ! TEMP
-!      call pf_regularization_minw(d, woepsilon, nanals, ws)
-!      hw = exp(-d*ws)
-      hw = exp(-d)      
-      hw = hw / sum(hw)
-      d = -log(hw)
-    end if
-
-    ! Everyone gets copies of -log(importance weights) for current observation
-    call mpi_bcast(d,nanals,mpi_real4,npob,mpi_comm_world,ierr)
-    hwop(1:nanals,nob) = d
+    nob = indxproc_obs(nproc+1,nob1)
+    d = ( ob(nob) - ( anal_obchunk_prior(1:nanals,nob1) + ensmean_obchunk_prior(nob1)) )
+    d = d*d*oberrvaruse(nob)
+    d = d - minval(d)
+    hw = exp(-d)
+    hw = hw / sum(hw)
+    d = -log(hw)
+    hwop_loc(1:nanals,nob1) = d
 
     ! Determine whether to skip ob
+    iskip_loc(nob1) = 0
     hw = exp(-d)
     hw = hw / sum(hw)
     if (one > 0.99_r_single*nanals*sum(hw**2) ) then
-      iskip(nob) = 1
+      iskip_loc(nob1) = 1
     end if
 
   end do
-  
+
+  ! ... and everyone gets copies of all of them in one exchange
+  call mpi_allgatherv(hwop_loc,wcounts(nproc+1),mpi_real4, &
+                      hwop,wcounts,wdispls,mpi_real4,mpi_comm_world,ierr)
+  call mpi_allgatherv(iskip_loc,ocounts(nproc+1),mpi_integer, &
+                      iskip_g,ocounts,odispls,mpi_integer,mpi_comm_world,ierr)
+  do nob=1,nobstot
+    iskip(nob) = iskip_g(colpos(nob))
+  end do
+
   ! First iteration caclulates beta coefficients for preventing weight collapse.
   ! Second iteration performs regularized update 
   do niter=1,maxiter
@@ -395,7 +419,7 @@ temperingloop: do outniter=1,maxoutiter
       end if
 
       ! Running total of -log importance weights
-      hw = hw + hwop(1:nanals,nob)
+      hw = hw + hwop(1:nanals,colpos(nob))
       hw = hw - minval(hw)
       
       ! Accumulate weights for obs at same location
@@ -1037,6 +1061,7 @@ deallocate(res_y)
 deallocate(wo)
 deallocate(hwo)
 deallocate(hwop)
+deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
 
 ! these allocated in loadbal, no longer needed
 if (min_res == 0.0) then
