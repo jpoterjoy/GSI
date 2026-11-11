@@ -135,7 +135,7 @@ integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
 integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
 real(r_single),dimension(nlevs_pres):: taperv
-logical lastiter, kdgrid, kdobs, do_update
+logical lastiter, kdgrid, kdobs, do_update, wactive
 
 ! New variables for local PF 
 character(8)  :: date
@@ -611,7 +611,7 @@ temperingloop: do outniter=1,maxoutiter
       ! Model space update. Called for regularization on first iteration and state update on second iteration.
       if (nf2 > 0) then
 
-!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws)
+!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive)
          do ii=1,nf2 ! loop over nearby horiz grid points
           do nb=1,nbackgrounds ! loop over background time levels
             !taper_disgrd is horizontal localization and taper(obt*obtimelinv) is time localization
@@ -627,7 +627,16 @@ temperingloop: do outniter=1,maxoutiter
                  taperv(nn)=taper_coeff*taper(lnsig*lnsiglinv)
               end if
 
-              if (taperv(nn) .gt. taper_thresh) then
+              ! Skip weights that are never used: in pass 1 those of finished
+              ! (zero-residual) levels, which get beta_x = 0 without looking at
+              ! wo; in later passes those with beta_x = 0 (no update, no KDDM)
+              if (niter == 1) then
+                wactive = res_x(i,nn,nb) > taper_thresh
+              else
+                wactive = beta_x(i,nn,nb) > zero
+              end if
+
+              if (taperv(nn) .gt. taper_thresh .and. wactive) then
                 wn = log( wt*taperv(nn) + one + wepsilon)
                 wn = wo(1:nanals,i,nn,nb) - wn
                 wn = wn - minval(wn)
@@ -699,6 +708,10 @@ temperingloop: do outniter=1,maxoutiter
           ws = beta_y(nob2)
 
           if ( ws .lt. taper_thresh ) cycle obs_update
+
+          ! Pass 1: weights of finished (zero-residual) obs are never used
+          ! (beta_y = 0 is set without looking at hwo)
+          if ( niter == 1 .and. res_y(nob2) <= taper_thresh ) cycle obs_update
 
           if (lnsig .lt. lnsigl(nob) .and. taper_disob(nob1) .gt. zero) then
 
