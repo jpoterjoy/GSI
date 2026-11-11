@@ -76,7 +76,7 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
-                  datestring, pf_resample, pf_seed, pf_sample_weights,&
+                  datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -375,8 +375,10 @@ temperingloop: do outniter=1,maxoutiter
     iskip_loc(nob1) = 0
     hw = exp(-d)
     hw = hw / sum(hw)
-    if (one > 0.99_r_single*nanals*sum(hw**2) ) then
-      iskip_loc(nob1) = 1
+    if (pf_skip_neff < one) then
+      if (one > pf_skip_neff*nanals*sum(hw**2) ) then
+        iskip_loc(nob1) = 1
+      end if
     end if
 
   end do
