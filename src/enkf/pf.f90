@@ -73,12 +73,13 @@ use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   obfit_prior, obfit_post, obsprd_prior, obsprd_post, obtime,&
                   obtype, oberrvarmean, numobspersat, deltapredx, biaspreds,&
                   oberrvar_orig, probgrosserr, prpgerr,&
-                  corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype
+                  corrlengthsq,lnsigl,obtimel,obloclat,obloclon,stattype,indxsat
 use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
                   pf_merge_unresampled, pf_bin_rho, pf_bin_sametype, pf_resample_neff,&
+                  pf_vloc_mode, pf_vloc_sensors, pf_vloc_halfwidth, pf_vloc_halfwidth_default,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -103,6 +104,14 @@ public :: pf_update
 ! the resampling random sequence is seeded once per run (pf_resample = 1)
 logical, save :: pf_seeded = .false.
 
+! Banded radiance vertical localization (pf_vloc_mode = 1, see pf_vloc_setup):
+! obh(nob) half-width of the band of ob nob (0: plain GC about its log-p),
+! obvc(nob) its binning class (satinfo row of a banded radiance, 0 otherwise),
+! obh_chunk(nob1) obh of this task's ob nob1
+logical, save :: vband = .false.
+real(r_single), allocatable, save :: obh(:), obh_chunk(:)
+integer(i_kind), allocatable, save :: obvc(:)
+
 ! Bin merges (pf_bin_rho > 0): this task's grid points and obs close to a bin
 ! centroid with their horizontal tapers, kept across the tempering iterations
 ! of a pf_update call while the bins do not change
@@ -125,7 +134,7 @@ use random_normal, only : rnorm, set_random_seed
 ! local variables.
 integer(i_kind) nob,nob1,nob2,npob,nf,nf2,ii,nobx,nskip,i,nrej, &
                 niter,maxiter,npt,nuse,ncount,nb,outniter,maxoutiter
-real(r_single) dist,lnsig,obt,corrlengthinv,lnsiglinv,obtimelinv
+real(r_single) dist,lnsig,obt,corrlengthinv,lnsiglinv,obtimelinv,hob
 real(r_single) corrsqr
 real(r_double) :: t1,t2,t3,t4,t5,t6,tbegin,tend,wepsilon,woepsilon
 real(r_single) :: max_res,max_beta,m1,m2,m3, &
@@ -172,7 +181,7 @@ integer(i_kind) nbins, ib, ibm, npb, nfb, nf2b, jj
 integer(i_kind) nbmdone, nbmres, nbmskip
 integer(i_kind), allocatable, dimension(:) :: bin_of, bin_n, bin_lastpos, bin_med, iskip_bins
 real(r_single), allocatable, dimension(:,:) :: bin_xyz
-real(r_single), allocatable, dimension(:) :: bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel
+real(r_single), allocatable, dimension(:) :: bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_h
 logical, allocatable, dimension(:) :: bin_oz
 type(bin_cache_type), allocatable, dimension(:) :: binc
 logical, allocatable, dimension(:) :: binc_done
@@ -239,6 +248,7 @@ allocate(anal_obchunk(nanals,nobs_max))
 allocate(sresults1(numptsperproc(nproc+1)),taper_disgrd(numptsperproc(nproc+1)))
 allocate(sresults2(numobsperproc(nproc+1)),taper_disob(numobsperproc(nproc+1)))
 use_bins = pf_bin_rho > zero
+call pf_vloc_setup()
 if (use_bins) allocate(bres1(max(1,numptsperproc(nproc+1))),bres2(max(1,numobsperproc(nproc+1))))
 allocate(buffertmp(nobstot))
 ! index array that controls assimilation order
@@ -536,12 +546,12 @@ temperingloop: do outniter=1,maxoutiter
       if (newloc) then
         if (allocated(bin_of)) then
           deallocate(bin_of,bin_n,bin_lastpos,bin_med,bin_xyz,bin_lnp,bin_time, &
-                     bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,binc,binc_done,iskip_bins)
+                     bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,bin_h,binc,binc_done,iskip_bins)
         end if
         allocate(iskip_bins(nobstot))
         iskip_bins = iskip
         call pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin_med, &
-                          bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz)
+                          bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz, bin_h)
         allocate(binc(nbins),binc_done(nbins))
         binc_done = .false.
       end if
@@ -632,6 +642,7 @@ temperingloop: do outniter=1,maxoutiter
           corrlengthinv=one/corrsqr
           lnsiglinv=one/lnsigl(nob)
           obtimelinv=one/obtimel(nob)
+          if (vband) hob = obh(nob)
           if ( newloc .or. &
               abs(obloclat(nob)-obloclat(nobm)) .gt. taper_thresh .or. &
               abs(obloclon(nob)-obloclon(nobm)) .gt. taper_thresh .or. &
@@ -674,6 +685,8 @@ temperingloop: do outniter=1,maxoutiter
             ! weights no longer read in this prepass (reset to zero after it)
             if ( nobx >= needpos(nob2) ) cycle pre_obs
             lnsig = abs(oblnp(nob)-oblnp_chunk(nob2))
+            ! banded radiances: distance beyond the bands of the ob and the target
+            if (vband) lnsig = max(0.0_r_single, lnsig - (hob + obh_chunk(nob2)))
             ws = beta_y(nob2)
             if ( ws .lt. taper_thresh ) cycle pre_obs
             if (lnsig .lt. lnsigl(nob) .and. taper_disob(nob1) .gt. zero) then
@@ -853,6 +866,7 @@ temperingloop: do outniter=1,maxoutiter
       corrlengthinv=one/corrsqr
       lnsiglinv=one/lnsigl(nob)
       obtimelinv=one/obtimel(nob)
+      if (vband) hob = obh(nob)
 
       !  Only need to recalculate nearest points when lat/lon is different
       if ( nobx == 1 .or. &
@@ -982,6 +996,8 @@ temperingloop: do outniter=1,maxoutiter
 
               tv = zero
               lnsig = abs(lnp_chunk(i,nl)-oblnp(nob))
+              ! banded radiances: distance beyond the band (factor 1 inside)
+              if (vband) lnsig = max(0.0_r_single, lnsig - hob)
               ! taper(lnsig*lnsiglinv) is vertical localization
               if(lnsig < lnsigl(nob)) then
                  tv=taper_coeff*taper(lnsig*lnsiglinv)
@@ -1086,6 +1102,8 @@ temperingloop: do outniter=1,maxoutiter
 
           nob2 = sresults2(nob1)%idx
           lnsig = abs(oblnp(nob)-oblnp_chunk(nob2))
+          ! banded radiances: distance beyond the bands of the ob and the target
+          if (vband) lnsig = max(0.0_r_single, lnsig - (hob + obh_chunk(nob2)))
           ws = beta_y(nob2)
 
           if ( ws .lt. taper_thresh ) cycle obs_update
@@ -1305,6 +1323,7 @@ temperingloop: do outniter=1,maxoutiter
                   taper_coeff = binc(ib)%stap(jj)*ttap(nb)*pf_alpha
                   tv = zero
                   lnsig = abs(lnp_chunk(i,nl)-bin_lnp(ib))
+                  if (vband) lnsig = max(0.0_r_single, lnsig - bin_h(ib))
                   if (lnsig < bin_lnsigl(ib)) tv = taper_coeff*taper(lnsig*lnsiglinv)
                   ws = beta_x(i,nl,nb)
                   if (.not. (tv*ws > taper_thresh)) cycle
@@ -1335,6 +1354,7 @@ temperingloop: do outniter=1,maxoutiter
               ws = beta_y(nob2)
               if ( ws .lt. taper_thresh ) cycle
               lnsig = abs(bin_lnp(ib)-oblnp_chunk(nob2))
+              if (vband) lnsig = max(0.0_r_single, lnsig - (bin_h(ib) + obh_chunk(nob2)))
               if (lnsig .ge. bin_lnsigl(ib)) cycle
               obt = abs(bin_time(ib)-obtime_chunk(nob2))
               if (obt .ge. bin_obtimel(ib)) cycle
@@ -1935,7 +1955,7 @@ if (use_bins) then
   deallocate(bres1,bres2)
   if (allocated(bin_of)) &
     deallocate(bin_of,bin_n,bin_lastpos,bin_med,bin_xyz,bin_lnp,bin_time, &
-               bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,binc,binc_done,iskip_bins)
+               bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,bin_h,binc,binc_done,iskip_bins)
 end if
 deallocate(indxassim,buffertmp)
 
@@ -2029,8 +2049,79 @@ endif
 
 end subroutine pf_merge_colw
 
+subroutine pf_vloc_setup()
+!------------------------------------------------------------------------
+! Half-widths of the banded radiance vertical localization (pf_vloc_mode = 1),
+! once per run: obh(nob) = the half-width of the radiance's sensor family
+! (obtype up to its first '_', matched with pf_vloc_sensors; otherwise
+! pf_vloc_halfwidth_default), 0 for conventional and ozone obs; obvc(nob) = its
+! satinfo row (indxsat: sensor, platform and channel) if obh > 0, else 0.
+!------------------------------------------------------------------------
+integer(i_kind) :: nob, nob1, i, k, ns
+integer(i_kind) :: nfam
+character(len=20) :: fam
+character(len=20), allocatable :: famname(:)
+integer(i_kind), allocatable :: famcount(:)
+real(r_single), allocatable :: famh(:)
+
+vband = pf_vloc_mode == 1
+if (.not. vband) return
+if (allocated(obh)) then
+  if (size(obh) == nobstot .and. size(obh_chunk) == max(1,numobsperproc(nproc+1))) return
+  deallocate(obh, obh_chunk, obvc)
+end if
+allocate(obh(nobstot), obvc(nobstot), obh_chunk(max(1,numobsperproc(nproc+1))))
+obh = zero
+obvc = 0
+allocate(famname(nobs_sat+1), famcount(nobs_sat+1), famh(nobs_sat+1))
+nfam = 0
+do nob = nobs_conv+nobs_oz+1, nobstot
+  ns = nob - (nobs_conv+nobs_oz)
+  k = index(obtype(nob), '_')
+  if (k > 1) then
+    fam = obtype(nob)(1:k-1)
+  else
+    fam = obtype(nob)
+  end if
+  obh(nob) = pf_vloc_halfwidth_default
+  do i = 1, size(pf_vloc_sensors)
+    if (len_trim(pf_vloc_sensors(i)) == 0) cycle
+    if (trim(adjustl(pf_vloc_sensors(i))) == trim(adjustl(fam))) then
+      obh(nob) = pf_vloc_halfwidth(i)
+      exit
+    end if
+  end do
+  if (obh(nob) > zero) obvc(nob) = indxsat(ns)
+  if (nproc == 0) then
+    do i = 1, nfam
+      if (famname(i) == fam) exit
+    end do
+    if (i > nfam) then
+      nfam = nfam + 1
+      famname(nfam) = fam
+      famcount(nfam) = 0
+      famh(nfam) = obh(nob)
+    end if
+    famcount(i) = famcount(i) + 1
+  end if
+end do
+do nob1 = 1, numobsperproc(nproc+1)
+  obh_chunk(nob1) = obh(indxproc_obs(nproc+1,nob1))
+end do
+if (nproc == 0) then
+  write(6,'(a,i9,a,i9,a)') ' PFVLOC banded radiance localization: ',count(obh > zero), &
+       ' of ',nobs_sat,' radiances banded'
+  do i = 1, nfam
+    write(6,'(a,a20,a,i9,a,f6.3)') ' PFVLOC family ',famname(i),' obs ',famcount(i), &
+         ' half-width (ln p) ',famh(i)
+  end do
+end if
+deallocate(famname, famcount, famh)
+
+end subroutine pf_vloc_setup
+
 subroutine pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin_med, &
-                        bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz)
+                        bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz, bin_h)
 !------------------------------------------------------------------------
 ! Bins of nearby obs for the merges (pf_bin_rho > 0); the GSI form of DART
 ! pf_make_bins (assim_tools_mod.pf.f90 3826-4039, LPF 747a7e45f). Every task
@@ -2038,7 +2129,8 @@ subroutine pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin
 ! localization scales. Obs are taken in loop order (indxassim), skipped obs
 ! (iskip = 1) are not binned (bin_of = 0). An ob joins the lowest-numbered bin
 ! of its class (with univaroz ozone obs only with ozone obs; with
-! pf_bin_sametype only the same obtype) whose centroid has the coefficient
+! pf_bin_sametype only the same obtype; with pf_vloc_mode = 1 a banded
+! radiance only with obs of its channel, obvc) whose centroid has the coefficient
 !   taper(chord/corrlength) * taper(|dlnp|/lnsigl) * taper(|dt|/obtimel)
 ! >= pf_bin_rho with it, each scale the smaller of the ob's and the bin's (the
 ! bin's = the smallest of its members), otherwise it starts a new bin. The
@@ -2056,6 +2148,7 @@ integer(i_kind), allocatable, intent(out) :: bin_of(:), bin_n(:), bin_lastpos(:)
 real(r_single), allocatable, intent(out) :: bin_xyz(:,:), bin_lnp(:), bin_time(:), &
                                             bin_corrsq(:), bin_lnsigl(:), bin_obtimel(:)
 logical, allocatable, intent(out) :: bin_oz(:)
+real(r_single), allocatable, intent(out) :: bin_h(:)
 
 real(r_double), allocatable :: ssum(:,:)
 real(r_single), allocatable :: best(:), xyz(:,:), blnp(:), btime(:), bcsq(:), blns(:), bobt(:)
@@ -2194,6 +2287,18 @@ bin_corrsq = bcsq(1:nbins)
 bin_lnsigl = blns(1:nbins)
 bin_obtimel = bobt(1:nbins)
 bin_oz = boz(1:nbins)
+! band of a bin (pf_vloc_mode = 1): banded radiances are binned by channel, so
+! all members share it (the smallest is taken anyway); 0 = plain GC
+allocate(bin_h(nbins))
+bin_h = zero
+if (vband) then
+  bin_h = huge(1.0_r_single)
+  do nobx = 1, nobstot
+    nob = indxassim(nobx)
+    b = bin_of(nob)
+    if (b > 0) bin_h(b) = min(bin_h(b), obh(nob))
+  end do
+end if
 
 if (nproc == 0) then
   ! bins of 1, 2, 3-5, 6-10, 11-20, > 20 obs
@@ -2256,6 +2361,11 @@ bin_accepts = .false.
 if (boz(b) .neqv. isoz) return
 if (pf_bin_sametype) then
   if (obtype(nob) /= obtype(first(b))) return
+end if
+! banded radiances only with obs of the same channel (DART: types with a
+! vertical table are binned only with their own type)
+if (vband) then
+  if (obvc(nob) /= obvc(first(b))) return
 end if
 bin_accepts = coef(nob, b, min(corrlengthsq(nob), bcsq(b)), min(lnsigl(nob), blns(b)), &
                    min(obtimel(nob), bobt(b))) >= pf_bin_rho

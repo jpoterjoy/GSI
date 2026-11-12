@@ -341,6 +341,30 @@ logical,public         :: pf_bin_sametype = .false.
 !   DART default now 1.0 = always unless the weights are exactly uniform).
 !   Default 0.98 = the test hard-coded so far (GSI v3 and DART before bdf34823e).
 real(r_double),public  :: pf_resample_neff = 0.98_r_double
+! pf_vloc_mode: vertical localization of radiances in the LPF.
+!   0 (default): GC in log-p about the peak of the weighting function
+!     (Press_Max_Weight_Function), cutoff lnsigcutoffsat*, as before.
+!   1: banded support (the DART support rule with a band about the peak): an
+!     assimilated radiance with half-width h > 0 has the vertical factor 1 for
+!     |dlnp| <= h and taper((|dlnp| - h)/lnsigl) outside (lnsigl from
+!     lnsigcutoffsat*, so the factor reaches 0 at h + lnsigl), for the state,
+!     and for obs priors with the target's half-width added (an ob prior
+!     depends on the levels of its own band); bin merges use the band of the
+!     bin's channel. Such radiances are binned only with obs of the same
+!     channel (satinfo row: same sensor, platform and channel); the bin
+!     acceptance coefficient is the one of mode 0 (the band does not change
+!     how much two shifted copies of the localization differ). Conventional
+!     and ozone obs (h = 0) are unchanged. Requires pf_bin_rho > 0.
+integer(i_kind),public :: pf_vloc_mode = 0
+! pf_vloc_sensors / pf_vloc_halfwidth: the half-width h (in ln p, i.e. scale
+!   heights) of the radiances of each sensor family, matched with the obtype up
+!   to its first '_' (sattypes_rad: 'amsua' for amsua_n19, 'iasi' for
+!   iasi_metop-b, 'cris-fsr' for cris-fsr_n20); radiances of other families
+!   get pf_vloc_halfwidth_default. Used with pf_vloc_mode = 1 only.
+integer(i_kind),parameter,public :: pf_vloc_maxsens = 40
+character(len=20),public :: pf_vloc_sensors(pf_vloc_maxsens) = ''
+real(r_single),public    :: pf_vloc_halfwidth(pf_vloc_maxsens) = 0.0
+real(r_single),public    :: pf_vloc_halfwidth_default = 0.0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -387,7 +411,8 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
                    pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype,&
-                   pf_resample_neff
+                   pf_resample_neff,pf_vloc_mode,pf_vloc_sensors,pf_vloc_halfwidth,&
+                   pf_vloc_halfwidth_default
 
 contains
 
@@ -759,6 +784,25 @@ if (nproc == 0) then
      print *,'pf_bin_rho > 0 requires pf_sample_weights = 1 (bin resampling'// &
              ' uses the tempered accumulated weights of the most central ob)'
      call stop2(19)
+   end if
+   if (pf_flag .and. pf_vloc_mode /= 0) then
+     if (pf_vloc_mode /= 1) then
+       print *,'pf_vloc_mode must be 0 (GC about the peak) or 1 (banded support)'
+       call stop2(19)
+     end if
+     if (pf_bin_rho <= 0.0) then
+       print *,'pf_vloc_mode = 1 requires pf_bin_rho > 0 (the co-located batching'// &
+               ' would localize all channels of a footprint with one band)'
+       call stop2(19)
+     end if
+     if (modelspace_vloc) then
+       print *,'pf_vloc_mode = 1 needs the ob-space vertical localization (modelspace_vloc = F)'
+       call stop2(19)
+     end if
+     if (any(pf_vloc_halfwidth < 0.0) .or. pf_vloc_halfwidth_default < 0.0) then
+       print *,'pf_vloc_halfwidth and pf_vloc_halfwidth_default must be >= 0'
+       call stop2(19)
+     end if
    end if
    if (letkf_flag .and. univaroz) then
      print *,'univaroz is not supported in LETKF!'
