@@ -662,7 +662,13 @@ temperingloop: do outniter=1,maxoutiter
               endif
             end do
           end if
-!$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,wn,ws)
+          ! obs whose weights are still read: parallel only if there are enough
+          ! of them to pay for the parallel region (same arithmetic either way)
+          n = 0
+          do nob1=1,nf
+            if ( nobx < needpos(sresults2(nob1)%idx) ) n = n + 1
+          end do
+!$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,wn,ws) if(n > 16)
           pre_obs: do nob1=1,nf
             nob2 = sresults2(nob1)%idx
             ! weights no longer read in this prepass (reset to zero after it)
@@ -955,7 +961,9 @@ temperingloop: do outniter=1,maxoutiter
       ! and level, the level's weight column is updated first, then the variables on
       ! that level are merged, with their (shared) moment weights computed once.
       ! Every column gets the same arithmetic as before (bit-identical results).
-      if (nf2 > 0) then
+      ! The obs-space update below (independent: other arrays) runs in the same
+      ! parallel region, so threads done with the state loop go on to it.
+      if (nf2 > 0 .or. nf > 0) then
 
         ! time localization of each background (as before, once per ob)
         do nb=1,nbackgrounds
@@ -963,7 +971,8 @@ temperingloop: do outniter=1,maxoutiter
           ttap(nb) = taper(obt*obtimelinv)
         end do
 
-!$omp parallel do collapse(2) schedule(dynamic,4) private(ii,nl,i,nb,k,nn,lnsig,tv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive,w2ok,xo8,ens8,es8,incr8,m8,v8,io)
+!$omp parallel private(ii,nl,i,nb,k,nn,lnsig,tv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive,w2ok,xo8,ens8,es8,incr8,m8,v8,io,nob1,nob2,obt)
+!$omp do collapse(2) schedule(dynamic,4)
         do ii=1,nf2 ! loop over nearby horiz grid points
           do nl=1,nlevs_pres ! and pressure levels
             i = sresults1(ii)%idx
@@ -1069,15 +1078,10 @@ temperingloop: do outniter=1,maxoutiter
             end do ! end loop over background time levels
           end do ! end loop over pressure levels
         end do ! end loop over nearby horiz grid points
-!$omp end parallel do
-      end if ! nf2 > 0
-
-      t4 = t4 + mpi_wtime() - t1
-      t1 = mpi_wtime()
+!$omp end do nowait
 
       ! Obs-space update performed on each iteration
-      if (nf > 0) then
-         !$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,xo8,ens8,es8,incr8,m8,v8,io)
+!$omp do schedule(dynamic,1)
         obs_update: do nob1=1,nf
 
           nob2 = sresults2(nob1)%idx
@@ -1180,9 +1184,13 @@ temperingloop: do outniter=1,maxoutiter
             end if ! check if within time cutoff
           end if ! check if in localization region
        end do obs_update ! obs update loop
-!$omp end parallel do
-      end if ! no close obs.
+!$omp end do
+!$omp end parallel
+      end if ! nf2 > 0 or nf > 0
 
+      ! (t4 = state and obs-space updates of the ob, t5 = bin obs-space merges)
+      t4 = t4 + mpi_wtime() - t1
+      t1 = mpi_wtime()
       t5 = t5 + mpi_wtime() - t1
       t1 = mpi_wtime()
 
