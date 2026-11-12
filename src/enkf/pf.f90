@@ -193,6 +193,15 @@ logical, allocatable, dimension(:) :: acty
 type(kdtree2_result),dimension(:),allocatable :: sresults1,sresults2 
 integer(i_kind) nn,nnn,nobm,nsame,nn1,nn2,oz_ind
 real(r_single),dimension(nlevs_pres):: taperv
+! state loops over (grid point, pressure level): nvl(l) control-vector levels
+! (variables) on pressure level l, lvar(1:nvl(l),l) their indices; ttap time
+! localization per background
+integer(i_kind) nl, k
+integer(i_kind), allocatable, dimension(:) :: nvl
+integer(i_kind), allocatable, dimension(:,:) :: lvar
+real(r_single) tv
+real(r_single), allocatable, dimension(:) :: ttap
+logical w2ok
 logical lastiter, kdgrid, kdobs, do_update, wactive
 
 ! New variables for local PF 
@@ -273,6 +282,20 @@ if (pf_resample == 1 .and. .not. pf_seeded) then
   call set_random_seed(pf_seed_value(datestring, pf_seed, nproc), nproc)
   pf_seeded = .true.
 end if
+
+! variables on each pressure level, in control-vector order
+allocate(nvl(nlevs_pres),ttap(nbackgrounds))
+nvl = 0
+do nn=1,ncdim
+  nvl(index_pres(nn)) = nvl(index_pres(nn)) + 1
+end do
+allocate(lvar(max(1,maxval(nvl)),nlevs_pres))
+nvl = 0
+do nn=1,ncdim
+  nl = index_pres(nn)
+  nvl(nl) = nvl(nl) + 1
+  lvar(nvl(nl),nl) = nn
+end do
 
 ! define a few frequently used parameters
 r_nanals=one/float(nanals)
@@ -926,110 +949,125 @@ temperingloop: do outniter=1,maxoutiter
       end if
 
       ! Model space update. Called for regularization on first iteration and state update on second iteration.
+      ! Parallel over (nearby grid point, pressure level): loadbal scatters each
+      ! task's grid points over the globe, so a task has only a few points close to
+      ! an ob and a loop over points alone leaves most threads idle. For each point
+      ! and level, the level's weight column is updated first, then the variables on
+      ! that level are merged, with their (shared) moment weights computed once.
+      ! Every column gets the same arithmetic as before (bit-identical results).
       if (nf2 > 0) then
 
-!$omp parallel do schedule(dynamic,1) private(ii,i,nb,obt,n,nn,nnn,lnsig,taperv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive,xo8,ens8,es8,incr8,m8,v8,io)
-         do ii=1,nf2 ! loop over nearby horiz grid points
-          do nb=1,nbackgrounds ! loop over background time levels
-            !taper_disgrd is horizontal localization and taper(obt*obtimelinv) is time localization
-            obt = abs(obtime(nob)-(nhr_anal(nb)-fhr_assim))
-            taper_coeff=taper_disgrd(ii)*taper(obt*obtimelinv)*pf_alpha
-            i = sresults1(ii)%idx
+        ! time localization of each background (as before, once per ob)
+        do nb=1,nbackgrounds
+          obt = abs(obtime(nob)-(nhr_anal(nb)-fhr_assim))
+          ttap(nb) = taper(obt*obtimelinv)
+        end do
 
-            taperv = zero
-            do nn=1,nlevs_pres
-              lnsig = abs(lnp_chunk(i,nn)-oblnp(nob))
+!$omp parallel do collapse(2) schedule(dynamic,4) private(ii,nl,i,nb,k,nn,lnsig,tv,taper_coeff,prior_ens,post_ens,samp_ens,ens_mean,ens_var,wn,w2,d,em,ws,wactive,w2ok,xo8,ens8,es8,incr8,m8,v8,io)
+        do ii=1,nf2 ! loop over nearby horiz grid points
+          do nl=1,nlevs_pres ! and pressure levels
+            i = sresults1(ii)%idx
+            do nb=1,nbackgrounds ! loop over background time levels
+              !taper_disgrd is horizontal localization and ttap the time localization
+              taper_coeff=taper_disgrd(ii)*ttap(nb)*pf_alpha
+
+              tv = zero
+              lnsig = abs(lnp_chunk(i,nl)-oblnp(nob))
               ! taper(lnsig*lnsiglinv) is vertical localization
               if(lnsig < lnsigl(nob)) then
-                 taperv(nn)=taper_coeff*taper(lnsig*lnsiglinv)
+                 tv=taper_coeff*taper(lnsig*lnsiglinv)
               end if
 
               ! Skip weights that are never used: in pass 1 those of finished
               ! (zero-residual) levels, which get beta_x = 0 without looking at
               ! wo; in later passes those with beta_x = 0 (no update, no KDDM)
               if (niter == 1) then
-                wactive = res_x(i,nn,nb) > taper_thresh
+                wactive = res_x(i,nl,nb) > taper_thresh
               else
-                wactive = beta_x(i,nn,nb) > zero
+                wactive = beta_x(i,nl,nb) > zero
               end if
 
-              if (taperv(nn) .gt. taper_thresh .and. wactive) then
-                wn = log( wt*taperv(nn) + one + wepsilon)
-                wn = wo(1:nanals,i,nn,nb) - wn
+              if (tv .gt. taper_thresh .and. wactive) then
+                wn = log( wt*tv + one + wepsilon)
+                wn = wo(1:nanals,i,nl,nb) - wn
                 wn = wn - minval(wn)
-                wo(1:nanals,i,nn,nb) = wn
-             end if
-            end do
+                wo(1:nanals,i,nl,nb) = wn
+              end if
 
-            if (do_update) then
+              if (.not. do_update) cycle
 
-              state_update: do nn=nn1,nn2
+              ws = beta_x(i,nl,nb)
+              taper_coeff = tv*ws
+              if (.not. (taper_coeff .gt. taper_thresh)) cycle
 
-                nnn=index_pres(nn)
-                ws = beta_x(i,nnn,nb)
-                taper_coeff = taperv(nnn)*ws
+              ! variables on this level (control vector order)
+              w2ok = .false.
+              state_update: do k=1,nvl(nl)
 
-                if (taper_coeff .gt. taper_thresh) then
-                   
-                  ! Particles from previous updates
-                  prior_ens = prior_chunk(1:nanals,i,nn,nb) + ensmean_chunk_prior_temp(i,nn,nb)
-                  if (all(prior_ens == prior_ens(1))) cycle state_update
+                nn = lvar(k,nl)
+                if (nn < nn1 .or. nn > nn2) cycle state_update
 
-                  post_ens(1:nanals) = anal_chunk(1:nanals,i,nn,nb) + ensmean_chunk(i,nn,nb)                        
-                  if (all(post_ens == post_ens(1))) cycle state_update
-                  
-                  ! Weights for computing moments
-                  w2 = exp(-wo(1:nanals,i,nnn,nb)*ws)
+                ! Particles from previous updates
+                prior_ens = prior_chunk(1:nanals,i,nn,nb) + ensmean_chunk_prior_temp(i,nn,nb)
+                if (all(prior_ens == prior_ens(1))) cycle state_update
+
+                post_ens(1:nanals) = anal_chunk(1:nanals,i,nn,nb) + ensmean_chunk(i,nn,nb)
+                if (all(post_ens == post_ens(1))) cycle state_update
+
+                ! Weights for computing moments (the same for all variables of the level)
+                if (.not. w2ok) then
+                  w2 = exp(-wo(1:nanals,i,nl,nb)*ws)
                   w2 = w2 / sum(w2)
+                  w2ok = .true.
+                end if
 
-                  if (pf_merge /= 0 .or. pf_nmoments /= 2) then
-                    ! DART merge (pf_tools pf_update or pf_update_qm), in double
-                    xo8 = real(prior_ens,r_double)
-                    m8 = sum(w2*xo8)
-                    v8 = sum( w2*(xo8 - m8)**2 ) / (1.0_r_double - sum(w2*w2))
-                    ens8 = real(post_ens,r_double)
-                    es8 = xo8(indx)
-                    if (pf_merge == 1) then
-                      call index_sort(xo8, io, nanals)
-                      call dart_pf_update_qm(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
-                                             es8, xo8, w2, io)
-                    else
-                      call dart_pf_update(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
-                                          es8, xo8, w2, pf_nmoments)
-                    end if
-                    ens8 = ens8 + incr8
-                    m8 = sum(ens8)/real(nanals,r_double)
-                    ensmean_chunk(i,nn,nb) = real(m8,r_single)
-                    anal_chunk(1:nanals,i,nn,nb) = real(ens8 - m8,r_single)
-                    cycle state_update
-                  end if
-
-                  ! Calculate posterior mean
-                  ens_mean = sum(w2*prior_ens)
-                  ensmean_chunk(i,nn,nb) = ens_mean
-
-                  ! Remove posterior mean
-                  post_ens = post_ens - ens_mean
-                  prior_ens = prior_ens - ens_mean
-                  samp_ens = prior_ens(indx)
-
-                  ens_var = sum( w2*prior_ens*prior_ens ) / (one - sum(w2*w2))
-                  post_ens = taper_coeff*samp_ens + (one - taper_coeff)*post_ens
-                  
-                  em = sum(post_ens)*r_nanals
-                  d = post_ens - em
-                  em = sum(d*d)*r_nanalsm1
-
-                  if (em .gt. taper_thresh) then
-                    anal_chunk(1:nanals,i,nn,nb) = d * sqrt(ens_var/em)
+                if (pf_merge /= 0 .or. pf_nmoments /= 2) then
+                  ! DART merge (pf_tools pf_update or pf_update_qm), in double
+                  xo8 = real(prior_ens,r_double)
+                  m8 = sum(w2*xo8)
+                  v8 = sum( w2*(xo8 - m8)**2 ) / (1.0_r_double - sum(w2*w2))
+                  ens8 = real(post_ens,r_double)
+                  es8 = xo8(indx)
+                  if (pf_merge == 1) then
+                    call index_sort(xo8, io, nanals)
+                    call dart_pf_update_qm(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
+                                           es8, xo8, w2, io)
                   else
-                    anal_chunk(1:nanals,i,nn,nb) = d
-                  endif
-                  
-                end if ! check if state is within localization region
-              end do state_update ! end loop over vertical levels
-            end if ! do update
-          end do ! end loop over background time levels
+                    call dart_pf_update(ens8, m8, v8, incr8, nanals, real(taper_coeff,r_double), &
+                                        es8, xo8, w2, pf_nmoments)
+                  end if
+                  ens8 = ens8 + incr8
+                  m8 = sum(ens8)/real(nanals,r_double)
+                  ensmean_chunk(i,nn,nb) = real(m8,r_single)
+                  anal_chunk(1:nanals,i,nn,nb) = real(ens8 - m8,r_single)
+                  cycle state_update
+                end if
+
+                ! Calculate posterior mean
+                ens_mean = sum(w2*prior_ens)
+                ensmean_chunk(i,nn,nb) = ens_mean
+
+                ! Remove posterior mean
+                post_ens = post_ens - ens_mean
+                prior_ens = prior_ens - ens_mean
+                samp_ens = prior_ens(indx)
+
+                ens_var = sum( w2*prior_ens*prior_ens ) / (one - sum(w2*w2))
+                post_ens = taper_coeff*samp_ens + (one - taper_coeff)*post_ens
+
+                em = sum(post_ens)*r_nanals
+                d = post_ens - em
+                em = sum(d*d)*r_nanalsm1
+
+                if (em .gt. taper_thresh) then
+                  anal_chunk(1:nanals,i,nn,nb) = d * sqrt(ens_var/em)
+                else
+                  anal_chunk(1:nanals,i,nn,nb) = d
+                endif
+
+              end do state_update ! end loop over the variables of the level
+            end do ! end loop over background time levels
+          end do ! end loop over pressure levels
         end do ! end loop over nearby horiz grid points
 !$omp end parallel do
       end if ! nf2 > 0
@@ -1244,26 +1282,37 @@ temperingloop: do outniter=1,maxoutiter
               nn2 = ncdim
             end if
 
-            ! State merges (beta and localization as in the ob updates above)
-!$omp parallel do schedule(dynamic,1) private(jj,i,nb,obt,nn,nnn,lnsig,taperv,taper_coeff,ws)
+            ! State merges (beta and localization as in the ob updates above),
+            ! parallel over (grid point, pressure level) as the ob updates, the
+            ! moment weights computed once per level
+            do nb=1,nbackgrounds
+              obt = abs(bin_time(ib)-(nhr_anal(nb)-fhr_assim))
+              ttap(nb) = taper(obt*obtimelinv)
+            end do
+!$omp parallel do collapse(2) schedule(dynamic,4) private(jj,nl,i,nb,k,nn,lnsig,tv,taper_coeff,ws,w2,w2ok)
             do jj=1,binc(ib)%ns
-              i = binc(ib)%sidx(jj)
-              do nb=1,nbackgrounds
-                obt = abs(bin_time(ib)-(nhr_anal(nb)-fhr_assim))
-                taper_coeff = binc(ib)%stap(jj)*taper(obt*obtimelinv)*pf_alpha
-                taperv = zero
-                do nn=1,nlevs_pres
-                  lnsig = abs(lnp_chunk(i,nn)-bin_lnp(ib))
-                  if (lnsig < bin_lnsigl(ib)) taperv(nn) = taper_coeff*taper(lnsig*lnsiglinv)
-                end do
-                do nn=nn1,nn2
-                  nnn = index_pres(nn)
-                  ws = beta_x(i,nnn,nb)
-                  if (taperv(nnn)*ws > taper_thresh) then
-                    call pf_merge_col(prior_chunk(1:nanals,i,nn,nb), ensmean_chunk_prior_temp(i,nn,nb), &
-                                      anal_chunk(1:nanals,i,nn,nb), ensmean_chunk(i,nn,nb), &
-                                      wo(1:nanals,i,nnn,nb), ws, taperv(nnn)*ws, indx)
-                  end if
+              do nl=1,nlevs_pres
+                i = binc(ib)%sidx(jj)
+                do nb=1,nbackgrounds
+                  taper_coeff = binc(ib)%stap(jj)*ttap(nb)*pf_alpha
+                  tv = zero
+                  lnsig = abs(lnp_chunk(i,nl)-bin_lnp(ib))
+                  if (lnsig < bin_lnsigl(ib)) tv = taper_coeff*taper(lnsig*lnsiglinv)
+                  ws = beta_x(i,nl,nb)
+                  if (.not. (tv*ws > taper_thresh)) cycle
+                  w2ok = .false.
+                  do k=1,nvl(nl)
+                    nn = lvar(k,nl)
+                    if (nn < nn1 .or. nn > nn2) cycle
+                    if (.not. w2ok) then
+                      w2 = exp(-wo(1:nanals,i,nl,nb)*ws)
+                      w2 = w2 / sum(w2)
+                      w2ok = .true.
+                    end if
+                    call pf_merge_colw(prior_chunk(1:nanals,i,nn,nb), ensmean_chunk_prior_temp(i,nn,nb), &
+                                       anal_chunk(1:nanals,i,nn,nb), ensmean_chunk(i,nn,nb), &
+                                       w2, tv*ws, indx)
+                  end do
                 end do
               end do
             end do
@@ -1866,6 +1915,7 @@ deallocate(hwo)
 deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
 deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc,needpos)
+deallocate(nvl,lvar,ttap)
 
 ! these allocated in loadbal, no longer needed
 if (min_res == 0.0) then
@@ -1902,19 +1952,35 @@ real(r_single), intent(in)    :: prior_pert(nanals), prior_mean, wlog(nanals), w
 real(r_single), intent(inout) :: pert(nanals), mean
 integer(i_kind), intent(in)   :: indx(nanals)
 
+real(r_double) :: w2(nanals)
+
+! Weights for computing moments
+w2 = exp(-wlog*ws)
+w2 = w2 / sum(w2)
+
+call pf_merge_colw(prior_pert, prior_mean, pert, mean, w2, tc, indx)
+
+end subroutine pf_merge_col
+
+subroutine pf_merge_colw(prior_pert, prior_mean, pert, mean, w2, tc, indx)
+!------------------------------------------------------------------------
+! pf_merge_col with the normalized moment weights w2 = exp(-wlog*ws)/sum
+! given (computed once for all variables of a pressure level).
+!------------------------------------------------------------------------
+real(r_single), intent(in)    :: prior_pert(nanals), prior_mean, tc
+real(r_double), intent(in)    :: w2(nanals)
+real(r_single), intent(inout) :: pert(nanals), mean
+integer(i_kind), intent(in)   :: indx(nanals)
+
 real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals), d(nanals)
 real(r_single) :: ens_mean, ens_var, em
-real(r_double) :: w2(nanals), xo8(nanals), ens8(nanals), es8(nanals), incr8(nanals), m8, v8
+real(r_double) :: xo8(nanals), ens8(nanals), es8(nanals), incr8(nanals), m8, v8
 integer :: io(nanals)
 
 prior_ens = prior_pert + prior_mean
 if (all(prior_ens == prior_ens(1))) return
 post_ens = pert + mean
 if (all(post_ens == post_ens(1))) return
-
-! Weights for computing moments
-w2 = exp(-wlog*ws)
-w2 = w2 / sum(w2)
 
 if (pf_merge /= 0 .or. pf_nmoments /= 2) then
   ! DART merge (pf_tools pf_update or pf_update_qm), in double
@@ -1953,7 +2019,7 @@ else
   pert = d
 endif
 
-end subroutine pf_merge_col
+end subroutine pf_merge_colw
 
 subroutine pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin_med, &
                         bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz)
