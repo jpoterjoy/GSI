@@ -335,6 +335,12 @@ real(r_single),public  :: pf_bin_rho = 0.0
 !   their own vertical localization later); .false. (default) any obs (but
 !   with univaroz ozone obs only with ozone obs)
 logical,public         :: pf_bin_sametype = .false.
+! pf_resample_neff: with pf_sample_weights = 1, an ob (or a bin of several obs)
+!   is resampled only if the Neff of its tempered accumulated weights is below
+!   pf_resample_neff * nanals (DART pf_resample_neff, DART commit bdf34823e;
+!   DART default now 1.0 = always unless the weights are exactly uniform).
+!   Default 0.98 = the test hard-coded so far (GSI v3 and DART before bdf34823e).
+real(r_double),public  :: pf_resample_neff = 0.98_r_double
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -380,7 +386,8 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
-                   pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype
+                   pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype,&
+                   pf_resample_neff
 
 contains
 

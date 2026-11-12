@@ -78,7 +78,7 @@ use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
-                  pf_merge_unresampled, pf_bin_rho, pf_bin_sametype,&
+                  pf_merge_unresampled, pf_bin_rho, pf_bin_sametype, pf_resample_neff,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -614,7 +614,7 @@ temperingloop: do outniter=1,maxoutiter
             w2 = w2 - minval(w2)
             w2 = exp(-w2)
             w2 = w2 / sum(w2)
-            if (one < 0.98_r_double*nanals*sum(w2*w2) ) then
+            if (one < pf_resample_neff*nanals*sum(w2*w2) ) then
               nloc = nloc + 1
               pos_loc(nloc) = nobx
               if (pf_resample == 1) then
@@ -698,7 +698,7 @@ temperingloop: do outniter=1,maxoutiter
                 w2 = w2 - minval(w2)
                 w2 = exp(-w2)
                 w2 = w2 / sum(w2)
-                if (one < 0.98_r_double*nanals*sum(w2*w2) ) then
+                if (one < pf_resample_neff*nanals*sum(w2*w2) ) then
                   nloc = nloc + 1
                   pos_loc(nloc) = nobx
                   if (pf_resample == 1) then
