@@ -358,13 +358,23 @@ real(r_double),public  :: pf_resample_neff = 0.98_r_double
 integer(i_kind),public :: pf_vloc_mode = 0
 ! pf_vloc_sensors / pf_vloc_halfwidth: the half-width h (in ln p, i.e. scale
 !   heights) of the radiances of each sensor family, matched with the obtype up
-!   to its first '_' (sattypes_rad: 'amsua' for amsua_n19, 'iasi' for
-!   iasi_metop-b, 'cris-fsr' for cris-fsr_n20); radiances of other families
+!   to its first '_' (e.g. 'amsua' for amsua_n19, 'iasi' for
+!   iasi_metop-b, 'avhrr3' for avhrr3_n19 (the obtype of AVHRR), 'cris-fsr' for
+!   cris-fsr_n20; the PFVLOC log lines list the families); radiances of other families
 !   get pf_vloc_halfwidth_default. Used with pf_vloc_mode = 1 only.
 integer(i_kind),parameter,public :: pf_vloc_maxsens = 40
 character(len=20),public :: pf_vloc_sensors(pf_vloc_maxsens) = ''
 real(r_single),public    :: pf_vloc_halfwidth(pf_vloc_maxsens) = 0.0
 real(r_single),public    :: pf_vloc_halfwidth_default = 0.0
+! pf_vloc_bin: which obs a banded radiance (h > 0) may share a bin with.
+!   0 (default): only obs of the same channel (satinfo row: sensor, platform
+!     and channel), the analogue of DART's rule for obs types with a table.
+!   1: any radiance of the same sensor family (same band half-width, all
+!     platforms and channels); the acceptance coefficient (vertical: GC of the
+!     peak distance) then keeps only channels whose bands nearly coincide, so
+!     members' localizations still differ from the centroid's by at most what
+!     pf_bin_rho allows. Far fewer single-ob merges (cheaper).
+integer(i_kind),public :: pf_vloc_bin = 0
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -412,7 +422,7 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
                    pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype,&
                    pf_resample_neff,pf_vloc_mode,pf_vloc_sensors,pf_vloc_halfwidth,&
-                   pf_vloc_halfwidth_default
+                   pf_vloc_halfwidth_default,pf_vloc_bin
 
 contains
 
@@ -797,6 +807,10 @@ if (nproc == 0) then
      end if
      if (modelspace_vloc) then
        print *,'pf_vloc_mode = 1 needs the ob-space vertical localization (modelspace_vloc = F)'
+       call stop2(19)
+     end if
+     if (pf_vloc_bin /= 0 .and. pf_vloc_bin /= 1) then
+       print *,'pf_vloc_bin must be 0 (same channel) or 1 (same sensor family)'
        call stop2(19)
      end if
      if (any(pf_vloc_halfwidth < 0.0) .or. pf_vloc_halfwidth_default < 0.0) then
