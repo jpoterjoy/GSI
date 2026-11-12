@@ -154,6 +154,12 @@ integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 ! pf_sample_weights = 1: loop positions of the batches this task resamples
 ! (the decision is the owner's), exchanged to set rflag on all tasks
 integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
+! pf_sample_weights = 1: the prepass accumulates the running obs-space weights of
+! this task's obs only while they can still be read: needpos(nob1) is the first
+! loop position from which the weights of local ob nob1 are no longer used
+! (its own position for a single ob; after the bin's last ob for the most
+! central ob of a bin of several obs; 0 for the other bin members)
+integer(i_kind), allocatable, dimension(:) :: needpos
 ! merge counts of the update pass (print only): merges done, of them with
 ! resampled indices, merges skipped because not resampled (pf_merge_unresampled)
 integer(i_kind) nmdone, nmres, nmskip
@@ -245,7 +251,7 @@ allocate(colpos(nobstot),iskip_g(nobstot))
 allocate(hwop_loc(nanals,max(1,numobsperproc(nproc+1))),iskip_loc(max(1,numobsperproc(nproc+1))))
 allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
 allocate(rflag(nobstot),idx_loc(nanals,max(1,numobsperproc(nproc+1))))
-allocate(pos_loc(max(1,numobsperproc(nproc+1))))
+allocate(pos_loc(max(1,numobsperproc(nproc+1))),needpos(max(1,numobsperproc(nproc+1))))
 allocate(rcounts(numproc),rdispls(numproc),rused(numproc),icounts(numproc),idispls(numproc))
 do np=1,numproc
   ocounts(np) = numobsperproc(np)
@@ -535,6 +541,21 @@ temperingloop: do outniter=1,maxoutiter
       rcounts = 0
       nloc = 0
       newloc = .true.
+      if (pf_sample_weights == 1) then
+        ! loop positions after which the prepass weights of each local ob are unused
+        needpos = 0
+        do nobx=1,nobstot
+          nob = indxassim(nobx)
+          if ( iskip(nob) == 1 .or. iprocob(nob) /= nproc ) cycle
+          single = .true.
+          if (use_bins) single = bin_n(bin_of(nob)) == 1
+          if (single) then
+            needpos(indxob_chunk(nob)) = nobx
+          else if (bin_med(bin_of(nob)) == nob) then
+            needpos(indxob_chunk(nob)) = bin_lastpos(bin_of(nob)) + 1
+          end if
+        end do
+      end if
       prepass: do nobx=1,nobstot
         nob = indxassim(nobx)
         if ( iskip(nob) == 1 ) cycle prepass
@@ -621,6 +642,8 @@ temperingloop: do outniter=1,maxoutiter
 !$omp parallel do schedule(dynamic,1) private(nob1,nob2,lnsig,obt,taper_coeff,wn,ws)
           pre_obs: do nob1=1,nf
             nob2 = sresults2(nob1)%idx
+            ! weights no longer read in this prepass (reset to zero after it)
+            if ( nobx >= needpos(nob2) ) cycle pre_obs
             lnsig = abs(oblnp(nob)-oblnp_chunk(nob2))
             ws = beta_y(nob2)
             if ( ws .lt. taper_thresh ) cycle pre_obs
@@ -1842,7 +1865,7 @@ deallocate(wo)
 deallocate(hwo)
 deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
-deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc)
+deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc,needpos)
 
 ! these allocated in loadbal, no longer needed
 if (min_res == 0.0) then
