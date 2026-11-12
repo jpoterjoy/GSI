@@ -321,6 +321,20 @@ integer(i_kind),public :: pf_dump = 0
 !   indices; .false. its merges are skipped and the nearby variables only
 !   accumulate its weights (DART assim_tools_mod.pf.f90 1995, 2219)
 logical,public         :: pf_merge_unresampled = .true.
+! pf_bin_rho > 0: merge-only bins of nearby obs (DART pf_make_bins). In loop
+!   order an ob joins the first bin whose centroid has localization coefficient
+!   (horizontal x vertical x time tapers, each with the smaller of the ob's and
+!   the bin's scales) >= pf_bin_rho with it, else starts a new bin. Every ob
+!   still accumulates its own localized weights; a bin of several obs is
+!   resampled and merged once, after its last ob, localized about its centroid,
+!   with indices drawn from the tempered weights of its most central ob.
+!   Replaces the co-located batching. Requires pf_sample_weights = 1. 0 = off
+!   (default); 1 bins only co-located obs (same position, log-p and time).
+real(r_single),public  :: pf_bin_rho = 0.0
+! pf_bin_sametype: .true. bins only obs of the same obtype (for obs types with
+!   their own vertical localization later); .false. (default) any obs (but
+!   with univaroz ozone obs only with ozone obs)
+logical,public         :: pf_bin_sametype = .false.
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -366,7 +380,7 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
-                   pf_obs_order,pf_dump,pf_merge_unresampled
+                   pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype
 
 contains
 
@@ -734,6 +748,11 @@ if (nproc == 0) then
       print *, 'must specify nx_res,ny_res and fv3fixpath when fv3_native is true'
       call stop2(19)
    endif
+   if (pf_flag .and. pf_bin_rho > 0.0 .and. pf_sample_weights /= 1) then
+     print *,'pf_bin_rho > 0 requires pf_sample_weights = 1 (bin resampling'// &
+             ' uses the tempered accumulated weights of the most central ob)'
+     call stop2(19)
+   end if
    if (letkf_flag .and. univaroz) then
      print *,'univaroz is not supported in LETKF!'
      call stop2(19)
