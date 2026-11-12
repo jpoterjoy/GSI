@@ -78,6 +78,7 @@ use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
+                  pf_merge_unresampled,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -144,6 +145,9 @@ integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 ! pf_sample_weights = 1: loop positions of the batches this task resamples
 ! (the decision is the owner's), exchanged to set rflag on all tasks
 integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
+! merge counts of the update pass (print only): merges done, of them with
+! resampled indices, merges skipped because not resampled (pf_merge_unresampled)
+integer(i_kind) nmdone, nmres, nmskip
 logical newloc
 ! pf_dump columns
 integer(i_kind) ndmp, nsel
@@ -411,6 +415,9 @@ temperingloop: do outniter=1,maxoutiter
 
     ! For keeping track of obs at same location
     nsame = 0
+    nmdone = 0
+    nmres = 0
+    nmskip = 0
     
     if (nproc .eq. 0) then
       write(msgstring, '(A,I3,A,I3)') &
@@ -785,6 +792,14 @@ temperingloop: do outniter=1,maxoutiter
       ! Skip update when Neff > threshold
       if ( niter == 2 .and. indx(1) .gt. 0 ) then
         do_update = .true.
+        ! DART: no merges when the particles are not resampled
+        if (rflag(nobx) /= 1 .and. .not. pf_merge_unresampled) then
+          do_update = .false.
+          nmskip = nmskip + 1
+        else
+          nmdone = nmdone + 1
+          if (rflag(nobx) == 1) nmres = nmres + 1
+        end if
       else
         do_update = .false.         
       endif
@@ -1432,6 +1447,9 @@ temperingloop: do outniter=1,maxoutiter
         print *,nskip,' out of',nobstot,'obs skipped,',nuse,' obs used'
         print *,nsame,' out of',nobstot,'have same location'
         print *,nrej,' obs rejected by varqc'
+        if (pf_diag .or. .not. pf_merge_unresampled) &
+          write(6,'(a,i3,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' merges',nmdone, &
+               ' (resampled',nmres,'), skipped (not resampled)',nmskip
       end if
       
     endif

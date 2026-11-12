@@ -316,6 +316,11 @@ integer(i_kind),public :: pf_obs_order = 0
 !   tempering iteration to pf_dump.bin (input of the offline unit checks of the
 !   pf_tools routines); 0 off (default)
 integer(i_kind),public :: pf_dump = 0
+! pf_merge_unresampled: .true. (default, v1) an ob (batch of co-located obs)
+!   whose particles are not resampled is still merged, with the identity
+!   indices; .false. its merges are skipped and the nearby variables only
+!   accumulate its weights (DART assim_tools_mod.pf.f90 1995, 2219)
+logical,public         :: pf_merge_unresampled = .true.
 
 namelist /nam_enkf/datestring,datapath,iassim_order,nvars,&
                    covinflatemax,covinflatemin,deterministic,sortinc,&
@@ -361,7 +366,7 @@ namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
                    pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
-                   pf_obs_order,pf_dump
+                   pf_obs_order,pf_dump,pf_merge_unresampled
 
 contains
 
