@@ -78,7 +78,7 @@ use constants, only: pi, one, zero, two
 use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   datestring, pf_resample, pf_seed, pf_sample_weights, pf_skip_neff,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
-                  pf_merge_unresampled,&
+                  pf_merge_unresampled, pf_bin_rho, pf_bin_sametype,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -102,6 +102,15 @@ public :: pf_update
 
 ! the resampling random sequence is seeded once per run (pf_resample = 1)
 logical, save :: pf_seeded = .false.
+
+! Bin merges (pf_bin_rho > 0): this task's grid points and obs close to a bin
+! centroid with their horizontal tapers, kept across the tempering iterations
+! of a pf_update call while the bins do not change
+type bin_cache_type
+  integer(i_kind) :: ns = 0, no = 0
+  integer(i_kind), allocatable :: sidx(:), oidx(:)
+  real(r_single), allocatable :: stap(:), otap(:)
+end type bin_cache_type
 
 contains
 
@@ -148,6 +157,20 @@ integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
 ! merge counts of the update pass (print only): merges done, of them with
 ! resampled indices, merges skipped because not resampled (pf_merge_unresampled)
 integer(i_kind) nmdone, nmres, nmskip
+! Bins of nearby obs (pf_bin_rho > 0, see pf_make_bins): bin_of(nob) bin of ob
+! nob (0 = not binned: skipped), bin_n members, bin_lastpos loop position of the
+! last member, bin_med most central member, centroid bin_xyz/bin_lnp/bin_time,
+! smallest member scales bin_corrsq/bin_lnsigl/bin_obtimel, bin_oz ozone class
+logical use_bins, single, do_bin
+integer(i_kind) nbins, ib, ibm, npb, nfb, nf2b, jj
+integer(i_kind) nbmdone, nbmres, nbmskip
+integer(i_kind), allocatable, dimension(:) :: bin_of, bin_n, bin_lastpos, bin_med, iskip_bins
+real(r_single), allocatable, dimension(:,:) :: bin_xyz
+real(r_single), allocatable, dimension(:) :: bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel
+logical, allocatable, dimension(:) :: bin_oz
+type(bin_cache_type), allocatable, dimension(:) :: binc
+logical, allocatable, dimension(:) :: binc_done
+type(kdtree2_result), dimension(:), allocatable :: bres1, bres2
 logical newloc
 ! pf_dump columns
 integer(i_kind) ndmp, nsel
@@ -200,6 +223,8 @@ tcall = mpi_wtime()
 allocate(anal_obchunk(nanals,nobs_max))
 allocate(sresults1(numptsperproc(nproc+1)),taper_disgrd(numptsperproc(nproc+1)))
 allocate(sresults2(numobsperproc(nproc+1)),taper_disob(numobsperproc(nproc+1)))
+use_bins = pf_bin_rho > zero
+if (use_bins) allocate(bres1(max(1,numptsperproc(nproc+1))),bres2(max(1,numobsperproc(nproc+1))))
 allocate(buffertmp(nobstot))
 ! index array that controls assimilation order
 allocate(indxassim(nobstot),iskip(nobstot))
@@ -418,6 +443,9 @@ temperingloop: do outniter=1,maxoutiter
     nmdone = 0
     nmres = 0
     nmskip = 0
+    nbmdone = 0
+    nbmres = 0
+    nbmskip = 0
     
     if (nproc .eq. 0) then
       write(msgstring, '(A,I3,A,I3)') &
@@ -469,6 +497,26 @@ temperingloop: do outniter=1,maxoutiter
       end do
       call quicksort(nobstot, buffertmp, indxassim)
     endif
+
+    ! Bins of nearby obs, formed redundantly on every task from the global ob
+    ! positions in loop order (again only if the skipped obs, and so the order,
+    ! change between tempering iterations; then the bin-merge cache is dropped)
+    if (use_bins .and. niter == 1) then
+      newloc = .not. allocated(bin_of)
+      if (.not. newloc) newloc = any(iskip /= iskip_bins)
+      if (newloc) then
+        if (allocated(bin_of)) then
+          deallocate(bin_of,bin_n,bin_lastpos,bin_med,bin_xyz,bin_lnp,bin_time, &
+                     bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,binc,binc_done,iskip_bins)
+        end if
+        allocate(iskip_bins(nobstot))
+        iskip_bins = iskip
+        call pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin_med, &
+                          bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz)
+        allocate(binc(nbins),binc_done(nbins))
+        binc_done = .false.
+      end if
+    end if
     tp(3) = mpi_wtime() - tq
   
     ! Reset obs and state-space weights each inner iteration
@@ -490,7 +538,12 @@ temperingloop: do outniter=1,maxoutiter
       prepass: do nobx=1,nobstot
         nob = indxassim(nobx)
         if ( iskip(nob) == 1 ) cycle prepass
-        if (nobx < nobstot) then
+        ! with bins every ob is taken by itself (no co-located batching)
+        single = .true.
+        if (use_bins) single = bin_n(bin_of(nob)) == 1
+        if (use_bins) then
+          rnear = 9999_r_single
+        else if (nobx < nobstot) then
           rnear = sum( (obloc(:,nob) - obloc(:,indxassim(nobx+1)))**2, 1)
         else
           rnear = 9999_r_single
@@ -508,8 +561,9 @@ temperingloop: do outniter=1,maxoutiter
           ! including the batch likelihood with localization 1, when their
           ! Neff < 0.98 nanals. hwo is the owner's running sum of the update
           ! pass, accumulated here without the updates (as obs_update below).
+          ! (an ob in a bin of several obs is resampled with its bin, below)
           npob = iprocob(nob)
-          if (nproc == npob) then
+          if (nproc == npob .and. single) then
             nob1 = indxob_chunk(nob)
             w2 = ( real(hwo(1:nanals,nob1),r_double) - log(real(nanals,r_double)*hw + wepsilon) ) &
                  * beta_y(nob1)
@@ -584,6 +638,32 @@ temperingloop: do outniter=1,maxoutiter
             end if
           end do pre_obs
 !$omp end parallel do
+
+          ! Bin of several obs ending here: its owner (that of the most central
+          ! ob) resamples from that ob's tempered accumulated weights, which now
+          ! include every ob of the bin (DART assim_tools_mod.pf.f90 1392-1416)
+          if (.not. single) then
+            ib = bin_of(nob)
+            if (bin_lastpos(ib) == nobx) then
+              ibm = bin_med(ib)
+              if (nproc == iprocob(ibm)) then
+                nob1 = indxob_chunk(ibm)
+                w2 = real(hwo(1:nanals,nob1),r_double) * beta_y(nob1)
+                w2 = w2 - minval(w2)
+                w2 = exp(-w2)
+                w2 = w2 / sum(w2)
+                if (one < 0.98_r_double*nanals*sum(w2*w2) ) then
+                  nloc = nloc + 1
+                  pos_loc(nloc) = nobx
+                  if (pf_resample == 1) then
+                    call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
+                  else
+                    call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+                  end if
+                end if
+              end if
+            end if
+          end if
 
           hw = zero
           cycle prepass
@@ -670,8 +750,13 @@ temperingloop: do outniter=1,maxoutiter
         cycle obsloop
       end if
 
-      ! Get distance to next ob to decide whether to batch importance weights 
-      if (nobx < nobstot) then
+      ! Get distance to next ob to decide whether to batch importance weights
+      ! (with bins every ob is taken by itself)
+      single = .true.
+      if (use_bins) single = bin_n(bin_of(nob)) == 1
+      if (use_bins) then
+        rnear = 9999_r_single
+      else if (nobx < nobstot) then
         rnear = sum( (obloc(:,nob) - obloc(:,indxassim(nobx+1)))**2, 1)
       else
         rnear = 9999_r_single
@@ -696,7 +781,7 @@ temperingloop: do outniter=1,maxoutiter
         ! Resampling indices (only used in the update pass, niter == 2),
         ! drawn by the owner before the pass (see prepass)
         if (niter == 2) then
-          if (rflag(nobx) == 1) then
+          if (rflag(nobx) == 1 .and. single) then
             rused(npob+1) = rused(npob+1) + 1
             indx = idx_all(1:nanals,rdispls(npob+1)+rused(npob+1))
           else
@@ -793,7 +878,10 @@ temperingloop: do outniter=1,maxoutiter
       if ( niter == 2 .and. indx(1) .gt. 0 ) then
         do_update = .true.
         ! DART: no merges when the particles are not resampled
-        if (rflag(nobx) /= 1 .and. .not. pf_merge_unresampled) then
+        if (.not. single) then
+          ! an ob in a bin of several obs is merged with its bin
+          do_update = .false.
+        else if (rflag(nobx) /= 1 .and. .not. pf_merge_unresampled) then
           do_update = .false.
           nmskip = nmskip + 1
         else
@@ -1036,6 +1124,153 @@ temperingloop: do outniter=1,maxoutiter
 
       t5 = t5 + mpi_wtime() - t1
       t1 = mpi_wtime()
+
+      ! Merge of a bin of several obs, after its last ob (update pass). The
+      ! weights already include every ob of the bin, each with its own
+      ! localization; the merge is localized about the bin centroid with the
+      ! smallest scales of its members (DART assim_tools_mod.pf.f90 2305-2456).
+      if (use_bins .and. niter == 2 .and. .not. single) then
+        ib = bin_of(nob)
+        if (bin_lastpos(ib) == nobx) then
+          ibm = bin_med(ib)
+          npb = iprocob(ibm)
+          do_bin = .true.
+          if (rflag(nobx) == 1) then
+            rused(npb+1) = rused(npb+1) + 1
+            indx = idx_all(1:nanals,rdispls(npb+1)+rused(npb+1))
+            nbmres = nbmres + 1
+          else if (pf_merge_unresampled) then
+            do nn = 1, nanals
+              indx(nn) = nn
+            end do
+          else
+            do_bin = .false.
+            nbmskip = nbmskip + 1
+          end if
+
+          if (do_bin) then
+            nbmdone = nbmdone + 1
+
+            ! This task's grid points and obs close to the centroid (cached)
+            if (.not. binc_done(ib)) then
+              corrsqr = bin_corrsq(ib)
+              corrlengthinv = one/corrsqr
+              nf2b = 0
+              if (kdgrid) then
+                call kdtree2_r_nearest(tp=kdtree_grid,qv=bin_xyz(:,ib),r2=corrsqr,&
+                     nfound=nf2b,nalloc=numptsperproc(nproc+1),results=bres1)
+              else
+                do npt=1,numptsperproc(nproc+1)
+                  r = sum( (bin_xyz(:,ib)-grdloc_chunk(:,npt))**2, 1 )
+                  if (r < corrsqr) then
+                    nf2b = nf2b + 1
+                    bres1(nf2b)%idx = npt
+                    bres1(nf2b)%dis = r
+                  end if
+                end do
+              end if
+              nfb = 0
+              if (kdobs) then
+                call kdtree2_r_nearest(tp=kdtree_obs,qv=bin_xyz(:,ib),r2=corrsqr,&
+                     nfound=nfb,nalloc=numobsperproc(nproc+1),results=bres2)
+              else
+                do nob1=1,numobsperproc(nproc+1)
+                  r = sum( (bin_xyz(:,ib)-obloc_chunk(:,nob1))**2, 1 )
+                  if (r < corrsqr) then
+                    nfb = nfb + 1
+                    bres2(nfb)%idx = nob1
+                    bres2(nfb)%dis = r
+                  end if
+                end do
+              end if
+              allocate(binc(ib)%sidx(nf2b),binc(ib)%stap(nf2b))
+              n = 0
+              do jj=1,nf2b
+                dist = taper(sqrt(bres1(jj)%dis*corrlengthinv))
+                if (dist > zero) then
+                  n = n + 1
+                  binc(ib)%sidx(n) = bres1(jj)%idx
+                  binc(ib)%stap(n) = dist
+                end if
+              end do
+              binc(ib)%ns = n
+              allocate(binc(ib)%oidx(nfb),binc(ib)%otap(nfb))
+              n = 0
+              do jj=1,nfb
+                nob2 = bres2(jj)%idx
+                ! ozone bins only merge ozone obs (univaroz)
+                if (bin_oz(ib) .and. obtype(indxproc_obs(nproc+1,nob2))(1:3) .ne. ' oz') cycle
+                dist = taper(sqrt(bres2(jj)%dis*corrlengthinv))
+                if (dist > zero) then
+                  n = n + 1
+                  binc(ib)%oidx(n) = nob2
+                  binc(ib)%otap(n) = dist
+                end if
+              end do
+              binc(ib)%no = n
+              binc_done(ib) = .true.
+            end if
+
+            lnsiglinv = one/bin_lnsigl(ib)
+            obtimelinv = one/bin_obtimel(ib)
+            if (bin_oz(ib) .and. oz_ind > 0) then
+              nn1 = (oz_ind-1)*nlevs+1
+              nn2 = oz_ind*nlevs
+            else
+              nn1 = 1
+              nn2 = ncdim
+            end if
+
+            ! State merges (beta and localization as in the ob updates above)
+!$omp parallel do schedule(dynamic,1) private(jj,i,nb,obt,nn,nnn,lnsig,taperv,taper_coeff,ws)
+            do jj=1,binc(ib)%ns
+              i = binc(ib)%sidx(jj)
+              do nb=1,nbackgrounds
+                obt = abs(bin_time(ib)-(nhr_anal(nb)-fhr_assim))
+                taper_coeff = binc(ib)%stap(jj)*taper(obt*obtimelinv)*pf_alpha
+                taperv = zero
+                do nn=1,nlevs_pres
+                  lnsig = abs(lnp_chunk(i,nn)-bin_lnp(ib))
+                  if (lnsig < bin_lnsigl(ib)) taperv(nn) = taper_coeff*taper(lnsig*lnsiglinv)
+                end do
+                do nn=nn1,nn2
+                  nnn = index_pres(nn)
+                  ws = beta_x(i,nnn,nb)
+                  if (taperv(nnn)*ws > taper_thresh) then
+                    call pf_merge_col(prior_chunk(1:nanals,i,nn,nb), ensmean_chunk_prior_temp(i,nn,nb), &
+                                      anal_chunk(1:nanals,i,nn,nb), ensmean_chunk(i,nn,nb), &
+                                      wo(1:nanals,i,nnn,nb), ws, taperv(nnn)*ws, indx)
+                  end if
+                end do
+              end do
+            end do
+!$omp end parallel do
+            t4 = t4 + mpi_wtime() - t1
+            t1 = mpi_wtime()
+
+            ! Obs-space merges
+!$omp parallel do schedule(dynamic,1) private(jj,nob2,lnsig,obt,taper_coeff,ws)
+            do jj=1,binc(ib)%no
+              nob2 = binc(ib)%oidx(jj)
+              ws = beta_y(nob2)
+              if ( ws .lt. taper_thresh ) cycle
+              lnsig = abs(bin_lnp(ib)-oblnp_chunk(nob2))
+              if (lnsig .ge. bin_lnsigl(ib)) cycle
+              obt = abs(bin_time(ib)-obtime_chunk(nob2))
+              if (obt .ge. bin_obtimel(ib)) cycle
+              taper_coeff = binc(ib)%otap(jj)*taper(lnsig*lnsiglinv)*taper(obt*obtimelinv)*pf_alpha
+              if ( taper_coeff .gt. taper_thresh ) then
+                call pf_merge_col(anal_obchunk_prior(1:nanals,nob2), ensmean_obchunk_prior(nob2), &
+                                  anal_obchunk(1:nanals,nob2), ensmean_obchunk(nob2), &
+                                  hwo(1:nanals,nob2), ws, taper_coeff*ws, indx)
+              end if
+            end do
+!$omp end parallel do
+            t5 = t5 + mpi_wtime() - t1
+            t1 = mpi_wtime()
+          end if
+        end if
+      end if
 
       ! Reset hw
       hw = zero
@@ -1447,9 +1682,12 @@ temperingloop: do outniter=1,maxoutiter
         print *,nskip,' out of',nobstot,'obs skipped,',nuse,' obs used'
         print *,nsame,' out of',nobstot,'have same location'
         print *,nrej,' obs rejected by varqc'
-        if (pf_diag .or. .not. pf_merge_unresampled) &
+        if (pf_diag .or. .not. pf_merge_unresampled .or. use_bins) &
           write(6,'(a,i3,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' merges',nmdone, &
                ' (resampled',nmres,'), skipped (not resampled)',nmskip
+        if (use_bins) &
+          write(6,'(a,i3,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' bin merges',nbmdone, &
+               ' (resampled',nbmres,'), skipped (not resampled)',nbmskip
       end if
       
     endif
@@ -1612,6 +1850,12 @@ if (min_res == 0.0) then
   deallocate(anal_obchunk_prior)
 end if
 deallocate(sresults1,sresults2)
+if (use_bins) then
+  deallocate(bres1,bres2)
+  if (allocated(bin_of)) &
+    deallocate(bin_of,bin_n,bin_lastpos,bin_med,bin_xyz,bin_lnp,bin_time, &
+               bin_corrsq,bin_lnsigl,bin_obtimel,bin_oz,binc,binc_done,iskip_bins)
+end if
 deallocate(indxassim,buffertmp)
 
 if (pf_profile) then
@@ -1622,6 +1866,322 @@ if (pf_profile) then
 end if
 
 end subroutine pf_update
+
+subroutine pf_merge_col(prior_pert, prior_mean, pert, mean, wlog, ws, tc, indx)
+!------------------------------------------------------------------------
+! Merge of one column (state variable or ob prior) for a bin merge: the
+! arithmetic of the per-ob merges in pf_update. prior_pert/prior_mean: the
+! particles at the start of this tempering iteration, pert/mean: the current
+! ones (updated), wlog: accumulated -log weights, ws: beta, tc: beta times the
+! localization coefficient, indx: resampling indices.
+!------------------------------------------------------------------------
+real(r_single), intent(in)    :: prior_pert(nanals), prior_mean, wlog(nanals), ws, tc
+real(r_single), intent(inout) :: pert(nanals), mean
+integer(i_kind), intent(in)   :: indx(nanals)
+
+real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals), d(nanals)
+real(r_single) :: ens_mean, ens_var, em
+real(r_double) :: w2(nanals), xo8(nanals), ens8(nanals), es8(nanals), incr8(nanals), m8, v8
+integer :: io(nanals)
+
+prior_ens = prior_pert + prior_mean
+if (all(prior_ens == prior_ens(1))) return
+post_ens = pert + mean
+if (all(post_ens == post_ens(1))) return
+
+! Weights for computing moments
+w2 = exp(-wlog*ws)
+w2 = w2 / sum(w2)
+
+if (pf_merge /= 0 .or. pf_nmoments /= 2) then
+  ! DART merge (pf_tools pf_update or pf_update_qm), in double
+  xo8 = real(prior_ens,r_double)
+  m8 = sum(w2*xo8)
+  v8 = sum( w2*(xo8 - m8)**2 ) / (1.0_r_double - sum(w2*w2))
+  ens8 = real(post_ens,r_double)
+  es8 = xo8(indx)
+  if (pf_merge == 1) then
+    call index_sort(xo8, io, nanals)
+    call dart_pf_update_qm(ens8, m8, v8, incr8, nanals, real(tc,r_double), es8, xo8, w2, io)
+  else
+    call dart_pf_update(ens8, m8, v8, incr8, nanals, real(tc,r_double), es8, xo8, w2, pf_nmoments)
+  end if
+  ens8 = ens8 + incr8
+  m8 = sum(ens8)/real(nanals,r_double)
+  mean = real(m8,r_single)
+  pert = real(ens8 - m8,r_single)
+  return
+end if
+
+! v1 algebra: posterior mean, blend, rescale to the posterior variance
+ens_mean = sum(w2*prior_ens)
+mean = ens_mean
+post_ens = post_ens - ens_mean
+prior_ens = prior_ens - ens_mean
+samp_ens = prior_ens(indx)
+ens_var = sum( w2*prior_ens*prior_ens ) / (one - sum(w2*w2))
+post_ens = tc*samp_ens + (one - tc)*post_ens
+em = sum(post_ens)*(one/float(nanals))
+d = post_ens - em
+em = sum(d*d)*(one/float(nanals-1))
+if (em .gt. epsilon(em)) then
+  pert = d * sqrt(ens_var/em)
+else
+  pert = d
+endif
+
+end subroutine pf_merge_col
+
+subroutine pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin_med, &
+                        bin_xyz, bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_oz)
+!------------------------------------------------------------------------
+! Bins of nearby obs for the merges (pf_bin_rho > 0); the GSI form of DART
+! pf_make_bins (assim_tools_mod.pf.f90 3826-4039, LPF 747a7e45f). Every task
+! forms the same bins from the global obloc (unit vectors), oblnp, obtime and
+! localization scales. Obs are taken in loop order (indxassim), skipped obs
+! (iskip = 1) are not binned (bin_of = 0). An ob joins the lowest-numbered bin
+! of its class (with univaroz ozone obs only with ozone obs; with
+! pf_bin_sametype only the same obtype) whose centroid has the coefficient
+!   taper(chord/corrlength) * taper(|dlnp|/lnsigl) * taper(|dt|/obtimel)
+! >= pf_bin_rho with it, each scale the smaller of the ob's and the bin's (the
+! bin's = the smallest of its members), otherwise it starts a new bin. The
+! centroid (members weighted equally: normalized mean unit vector, mean log-p,
+! mean time) is updated as obs join. The most central member (largest
+! coefficient with the final centroid, first in loop order on ties) gives the
+! bin's resampling weights. Bins are found through a grid of cubic cells on
+! the unit vector of their centroid (side >= the largest chord at which the
+! horizontal taper can reach pf_bin_rho), so only the 27 cells around an ob
+! are searched.
+!------------------------------------------------------------------------
+integer(i_kind), intent(in)  :: indxassim(nobstot), iskip(nobstot)
+integer(i_kind), intent(out) :: nbins
+integer(i_kind), allocatable, intent(out) :: bin_of(:), bin_n(:), bin_lastpos(:), bin_med(:)
+real(r_single), allocatable, intent(out) :: bin_xyz(:,:), bin_lnp(:), bin_time(:), &
+                                            bin_corrsq(:), bin_lnsigl(:), bin_obtimel(:)
+logical, allocatable, intent(out) :: bin_oz(:)
+
+real(r_double), allocatable :: ssum(:,:)
+real(r_single), allocatable :: best(:), xyz(:,:), blnp(:), btime(:), bcsq(:), blns(:), bobt(:)
+integer(i_kind), allocatable :: n(:), lastpos(:), med(:), first(:)
+logical, allocatable :: boz(:)
+integer(i_kind), allocatable :: head(:), nxt(:), prv(:), cellb(:)
+real(r_double) :: lo, hi, mid, hcell, rr
+real(r_single) :: rho, maxcsq
+integer(i_kind) :: nobx, nob, b, sel, ncell, ic(3), cnew, jx, jy, jz, i, nmulti, nmo, nmax
+integer(i_kind) :: hist(6)
+logical :: isoz
+
+allocate(bin_of(nobstot))
+allocate(ssum(5,nobstot), best(nobstot), xyz(3,nobstot), blnp(nobstot), btime(nobstot), &
+         bcsq(nobstot), blns(nobstot), bobt(nobstot), n(nobstot), lastpos(nobstot), &
+         med(nobstot), first(nobstot), boz(nobstot), nxt(nobstot), prv(nobstot), cellb(nobstot))
+
+! Largest normalized distance at which the taper reaches pf_bin_rho
+lo = 0.0_r_double
+hi = 1.0_r_double
+do i = 1, 60
+  mid = 0.5_r_double*(lo + hi)
+  if (taper(real(mid,r_single)) >= pf_bin_rho) then
+    lo = mid
+  else
+    hi = mid
+  end if
+end do
+maxcsq = zero
+do nob = 1, nobstot
+  if (iskip(nob) /= 1) maxcsq = max(maxcsq, corrlengthsq(nob))
+end do
+hcell = hi*sqrt(real(maxcsq,r_double))*1.01_r_double + 1.0e-6_r_double
+ncell = max(1, min(200, int(2.0_r_double/hcell)))
+allocate(head(ncell**3))
+head = 0
+
+nbins = 0
+bin_of = 0
+do nobx = 1, nobstot
+  nob = indxassim(nobx)
+  if (iskip(nob) == 1) cycle
+  isoz = univaroz .and. obtype(nob)(1:3) == ' oz'
+
+  ! First (lowest-numbered) bin in the cells around the ob that takes it
+  sel = 0
+  call bin_cell(obloc(:,nob), ic)
+  do jz = max(0, ic(3)-1), min(ncell-1, ic(3)+1)
+    do jy = max(0, ic(2)-1), min(ncell-1, ic(2)+1)
+      do jx = max(0, ic(1)-1), min(ncell-1, ic(1)+1)
+        b = head(1 + jx + ncell*(jy + ncell*jz))
+        do while (b > 0)
+          if (sel == 0 .or. b < sel) then
+            if (bin_accepts(b)) sel = b
+          end if
+          b = nxt(b)
+        end do
+      end do
+    end do
+  end do
+
+  if (sel == 0) then
+    nbins = nbins + 1
+    sel = nbins
+    ssum(:,sel) = 0.0_r_double
+    n(sel) = 0
+    bcsq(sel) = corrlengthsq(nob)
+    blns(sel) = lnsigl(nob)
+    bobt(sel) = obtimel(nob)
+    boz(sel) = isoz
+    first(sel) = nob
+  end if
+
+  ! Add the ob to the centroid sums
+  ssum(1:3,sel) = ssum(1:3,sel) + real(obloc(:,nob),r_double)
+  ssum(4,sel) = ssum(4,sel) + real(oblnp(nob),r_double)
+  ssum(5,sel) = ssum(5,sel) + real(obtime(nob),r_double)
+  n(sel) = n(sel) + 1
+  lastpos(sel) = nobx
+  bin_of(nob) = sel
+  bcsq(sel) = min(bcsq(sel), corrlengthsq(nob))
+  blns(sel) = min(blns(sel), lnsigl(nob))
+  bobt(sel) = min(bobt(sel), obtimel(nob))
+
+  ! Centroid
+  if (n(sel) == 1) then
+    xyz(:,sel) = obloc(:,nob)
+    blnp(sel) = oblnp(nob)
+    btime(sel) = obtime(nob)
+  else
+    rr = sqrt(sum(ssum(1:3,sel)**2))
+    xyz(:,sel) = real(ssum(1:3,sel)/rr,r_single)
+    blnp(sel) = real(ssum(4,sel)/n(sel),r_single)
+    btime(sel) = real(ssum(5,sel)/n(sel),r_single)
+  end if
+
+  ! Cell of the (new or moved) centroid
+  call bin_cell(xyz(:,sel), ic)
+  cnew = 1 + ic(1) + ncell*(ic(2) + ncell*ic(3))
+  if (n(sel) == 1) then
+    call cell_insert(sel, cnew)
+  else if (cnew /= cellb(sel)) then
+    if (prv(sel) > 0) then
+      nxt(prv(sel)) = nxt(sel)
+    else
+      head(cellb(sel)) = nxt(sel)
+    end if
+    if (nxt(sel) > 0) prv(nxt(sel)) = prv(sel)
+    call cell_insert(sel, cnew)
+  end if
+end do
+
+! Most central members
+best(1:nbins) = -one
+med(1:nbins) = 0
+do nobx = 1, nobstot
+  nob = indxassim(nobx)
+  b = bin_of(nob)
+  if (b == 0) cycle
+  rho = coef(nob, b, bcsq(b), blns(b), bobt(b))
+  if (rho > best(b)) then
+    best(b) = rho
+    med(b) = nob
+  end if
+end do
+
+allocate(bin_n(nbins), bin_lastpos(nbins), bin_med(nbins), bin_xyz(3,nbins), bin_lnp(nbins), &
+         bin_time(nbins), bin_corrsq(nbins), bin_lnsigl(nbins), bin_obtimel(nbins), bin_oz(nbins))
+bin_n = n(1:nbins)
+bin_lastpos = lastpos(1:nbins)
+bin_med = med(1:nbins)
+bin_xyz = xyz(:,1:nbins)
+bin_lnp = blnp(1:nbins)
+bin_time = btime(1:nbins)
+bin_corrsq = bcsq(1:nbins)
+bin_lnsigl = blns(1:nbins)
+bin_obtimel = bobt(1:nbins)
+bin_oz = boz(1:nbins)
+
+if (nproc == 0) then
+  ! bins of 1, 2, 3-5, 6-10, 11-20, > 20 obs
+  hist = 0
+  nmulti = 0
+  nmo = 0
+  nmax = 0
+  do b = 1, nbins
+    nmax = max(nmax, n(b))
+    if (n(b) > 1) then
+      nmulti = nmulti + 1
+      nmo = nmo + n(b)
+    end if
+    if (n(b) == 1) then
+      hist(1) = hist(1) + 1
+    else if (n(b) == 2) then
+      hist(2) = hist(2) + 1
+    else if (n(b) <= 5) then
+      hist(3) = hist(3) + 1
+    else if (n(b) <= 10) then
+      hist(4) = hist(4) + 1
+    else if (n(b) <= 20) then
+      hist(5) = hist(5) + 1
+    else
+      hist(6) = hist(6) + 1
+    end if
+  end do
+  write(6,'(a,i9,a,i9,a,f6.3,a,i4)') ' PFBINS ',count(bin_of > 0),' obs in ',nbins, &
+       ' bins; pf_bin_rho = ',pf_bin_rho,'; cells per dim ',ncell
+  write(6,'(a,i9,a,i9,a,f8.2,a,i6)') ' PFBINS bins of >1 obs ',nmulti,' with ',nmo, &
+       ' obs (mean ',real(nmo)/real(max(nmulti,1)),'), largest ',nmax
+  write(6,'(a,6(1x,i9))') ' PFBINS sizes 1, 2, 3-5, 6-10, 11-20, >20:',hist
+end if
+
+deallocate(ssum, best, xyz, blnp, btime, bcsq, blns, bobt, n, lastpos, med, first, boz, &
+           head, nxt, prv, cellb)
+
+contains
+
+! Localization coefficient between ob nob and the centroid of bin b, with the
+! given scales
+real(r_single) function coef(nob, b, csq, lns, obt)
+integer(i_kind), intent(in) :: nob, b
+real(r_single), intent(in) :: csq, lns, obt
+real(r_single) :: r2
+coef = zero
+r2 = sum( (obloc(:,nob) - xyz(:,b))**2 )
+if (r2 >= csq) return
+coef = taper(sqrt(r2/csq))
+if (coef <= zero) return
+coef = coef * taper(abs(oblnp(nob) - blnp(b))/lns)
+if (coef <= zero) return
+coef = coef * taper(abs(obtime(nob) - btime(b))/obt)
+end function coef
+
+! Whether bin b takes ob nob (the current ob of the loop above)
+logical function bin_accepts(b)
+integer(i_kind), intent(in) :: b
+bin_accepts = .false.
+if (boz(b) .neqv. isoz) return
+if (pf_bin_sametype) then
+  if (obtype(nob) /= obtype(first(b))) return
+end if
+bin_accepts = coef(nob, b, min(corrlengthsq(nob), bcsq(b)), min(lnsigl(nob), blns(b)), &
+                   min(obtimel(nob), bobt(b))) >= pf_bin_rho
+end function bin_accepts
+
+! Cell (0-based in each direction) of a unit vector
+subroutine bin_cell(u, icell)
+real(r_single), intent(in) :: u(3)
+integer(i_kind), intent(out) :: icell(3)
+icell = min(ncell-1, max(0, int((real(u,r_double) + 1.0_r_double)*ncell/2.0_r_double)))
+end subroutine bin_cell
+
+! Put bin b at the head of cell c's list
+subroutine cell_insert(b, c)
+integer(i_kind), intent(in) :: b, c
+prv(b) = 0
+nxt(b) = head(c)
+if (head(c) > 0) prv(head(c)) = b
+head(c) = b
+cellb(b) = c
+end subroutine cell_insert
+
+end subroutine pf_make_bins
 
 ! JPOTERJOY: additional subroutines for local PF
 
