@@ -80,6 +80,7 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
                   pf_merge_unresampled, pf_bin_rho, pf_bin_sametype, pf_resample_neff,&
                   pf_vloc_mode, pf_vloc_sensors, pf_vloc_halfwidth, pf_vloc_halfwidth_default,&
+                  pf_vloc_bin, pf_vloc_maxsens,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -106,7 +107,8 @@ logical, save :: pf_seeded = .false.
 
 ! Banded radiance vertical localization (pf_vloc_mode = 1, see pf_vloc_setup):
 ! obh(nob) half-width of the band of ob nob (0: plain GC about its log-p),
-! obvc(nob) its binning class (satinfo row of a banded radiance, 0 otherwise),
+! obvc(nob) its binning class (banded radiance: satinfo row, or with
+! pf_vloc_bin = 1 its sensor family; 0 otherwise),
 ! obh_chunk(nob1) obh of this task's ob nob1
 logical, save :: vband = .false.
 real(r_single), allocatable, save :: obh(:), obh_chunk(:)
@@ -2055,7 +2057,9 @@ subroutine pf_vloc_setup()
 ! once per run: obh(nob) = the half-width of the radiance's sensor family
 ! (obtype up to its first '_', matched with pf_vloc_sensors; otherwise
 ! pf_vloc_halfwidth_default), 0 for conventional and ozone obs; obvc(nob) = its
-! satinfo row (indxsat: sensor, platform and channel) if obh > 0, else 0.
+! satinfo row (indxsat: sensor, platform and channel) if obh > 0, else 0; with
+! pf_vloc_bin = 1 its family (index in pf_vloc_sensors, pf_vloc_maxsens+1 for
+! the default half-width) instead of the satinfo row.
 !------------------------------------------------------------------------
 integer(i_kind) :: nob, nob1, i, k, ns
 integer(i_kind) :: nfam
@@ -2084,14 +2088,22 @@ do nob = nobs_conv+nobs_oz+1, nobstot
     fam = obtype(nob)
   end if
   obh(nob) = pf_vloc_halfwidth_default
+  k = pf_vloc_maxsens + 1
   do i = 1, size(pf_vloc_sensors)
     if (len_trim(pf_vloc_sensors(i)) == 0) cycle
     if (trim(adjustl(pf_vloc_sensors(i))) == trim(adjustl(fam))) then
       obh(nob) = pf_vloc_halfwidth(i)
+      k = i
       exit
     end if
   end do
-  if (obh(nob) > zero) obvc(nob) = indxsat(ns)
+  if (obh(nob) > zero) then
+    if (pf_vloc_bin == 1) then
+      obvc(nob) = k
+    else
+      obvc(nob) = indxsat(ns)
+    end if
+  end if
   if (nproc == 0) then
     do i = 1, nfam
       if (famname(i) == fam) exit
@@ -2130,7 +2142,7 @@ subroutine pf_make_bins(indxassim, iskip, nbins, bin_of, bin_n, bin_lastpos, bin
 ! (iskip = 1) are not binned (bin_of = 0). An ob joins the lowest-numbered bin
 ! of its class (with univaroz ozone obs only with ozone obs; with
 ! pf_bin_sametype only the same obtype; with pf_vloc_mode = 1 a banded
-! radiance only with obs of its channel, obvc) whose centroid has the coefficient
+! radiance only with obs of its channel or family, obvc) whose centroid has the coefficient
 !   taper(chord/corrlength) * taper(|dlnp|/lnsigl) * taper(|dt|/obtimel)
 ! >= pf_bin_rho with it, each scale the smaller of the ob's and the bin's (the
 ! bin's = the smallest of its members), otherwise it starts a new bin. The
