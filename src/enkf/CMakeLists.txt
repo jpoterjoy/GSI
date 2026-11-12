@@ -96,6 +96,13 @@ list(APPEND EnKF_SRC_Fortran
 set(module_dir "${CMAKE_CURRENT_BINARY_DIR}/include/enkf")
 add_library(enkf_fortran_obj OBJECT ${EnKF_SRC_Fortran})
 set_target_properties(enkf_fortran_obj PROPERTIES Fortran_MODULE_DIRECTORY "${module_dir}")
+# Optional extra Fortran flags for the LPF files pf.f90 and pf_tools.f90 only, as a
+# CMake list, e.g. -DENKF_LPF_FFLAGS="-fp-model;fast=1;-fimf-precision=high". They come
+# after the global flags (so a -fp-model given here wins). Empty (default): global flags.
+set(ENKF_LPF_FFLAGS "" CACHE STRING "Extra Fortran flags (CMake list) for pf.f90 and pf_tools.f90")
+if(ENKF_LPF_FFLAGS)
+  set_source_files_properties(pf.f90 pf_tools.f90 PROPERTIES COMPILE_OPTIONS "${ENKF_LPF_FFLAGS}")
+endif()
 target_include_directories(enkf_fortran_obj INTERFACE $<BUILD_INTERFACE:${module_dir}>
                                                       $<INSTALL_INTERFACE:include/enkf>)
 target_compile_definitions(enkf_fortran_obj PRIVATE "_REAL8_")
