@@ -156,13 +156,16 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
     ! segment (containing observation prior ensemble) on each task.
     call MPI_Win_shared_query(shm_win, 0, segment_size, disp_unit, anal_ob_cp, ierr)
     call c_f_pointer(anal_ob_cp, anal_ob, [nanals, nobs_tot])
-    ! initialize shared memory window.
-    anal_ob=0
+    ! initialize shared memory window (once per node, by the node root; every
+    ! task zeroing it raced with the io tasks' writes of their members below)
+    if (nproc_shm == 0) anal_ob=0
     if (neigv > 0) then
        call MPI_Win_shared_query(shm_win2, 0, segment_size, disp_unit, anal_ob_modens_cp, ierr)
        call c_f_pointer(anal_ob_modens_cp, anal_ob_modens, [nens, nobs_tot])
-       anal_ob_modens=0
+       if (nproc_shm == 0) anal_ob_modens=0
     endif
+    ! the window must be zeroed before any task writes into it
+    call mpi_barrier(mpi_comm_world,ierr)
 
 ! read ensemble mean and every ensemble member
     if (nproc <= ntasks_io-1) then
@@ -306,6 +309,9 @@ subroutine mpi_getobs(obspath, datestring, nobs_conv, nobs_oz, nobs_sat, nobs_to
     do nob=1,nobs_tot
        ensmean_obbc(nob)  = sum(anal_ob(:,nob))*analsi
     enddo
+    ! every task must have read the full ob priors before the node root
+    ! overwrites them with perturbations below (race without this barrier)
+    call mpi_barrier(mpi_comm_world,ierr)
     if (nproc_shm == 0) then
        do nob=1,nobs_tot
 ! remove ensemble mean from each member.
