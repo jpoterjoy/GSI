@@ -301,6 +301,13 @@ real(r_single),public  :: pf_skip_neff = 0.99
 integer(i_kind),public :: pf_merge = 0
 integer(i_kind),public :: pf_nmoments = 2
 integer(i_kind),public :: pf_qm_moments = 2
+! pf_abs_floors: .false. (default) the merges' (pf_tools pf_update and
+!   pf_update_qm) zero-spread tests, variance floor and skewness/kurtosis gates
+!   are relative to the variable's spread; .true. the absolute DART values
+!   (variance floor 1e-12, i.e. a target std of at least 1e-6, gates 1e-5),
+!   meant for O(1) variables: in GSI units they inflated ozone, stratospheric
+!   humidity and cloud fields (std ~1e-10..1e-7) to std 1e-6 (gsi-lpf-v2..v5)
+logical,public         :: pf_abs_floors = .false.
 ! KDDM (pf_kddm 0 off, 1 extrapolated, 2 bounded). pf_kddm_all: 1 every
 !   weighted variable (default), 0 only where the posterior leaves the prior
 !   range (DART trigger). pf_kddm_dart: 0 the v1 routine (pf_kddm 1 only;
@@ -419,7 +426,7 @@ namelist /ozobs_enkf/sattypes_oz
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
-                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,&
+                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,pf_abs_floors,&
                    pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype,&
                    pf_resample_neff,pf_vloc_mode,pf_vloc_sensors,pf_vloc_halfwidth,&
                    pf_vloc_halfwidth_default,pf_vloc_bin
