@@ -80,7 +80,7 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   pf_merge, pf_nmoments, pf_kddm_all, pf_kddm_dart, pf_obs_order, pf_dump,&
                   pf_merge_unresampled, pf_bin_rho, pf_bin_sametype, pf_resample_neff,&
                   pf_vloc_mode, pf_vloc_sensors, pf_vloc_halfwidth, pf_vloc_halfwidth_default,&
-                  pf_vloc_bin, pf_vloc_maxsens,&
+                  pf_vloc_bin, pf_vloc_maxsens, pf_abs_floors,&
                   sortinc,numiter,nlevs,nvars,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
@@ -1172,7 +1172,7 @@ temperingloop: do outniter=1,maxoutiter
                 d = post_ens - em
                 em = sum(d*d)*r_nanalsm1
 
-                if (em .gt. taper_thresh) then
+                if (cf2_rescale(em, ens_var, ens_mean)) then
                   anal_chunk(1:nanals,i,nn,nb) = d * sqrt(ens_var/em)
                 else
                   anal_chunk(1:nanals,i,nn,nb) = d
@@ -1279,7 +1279,7 @@ temperingloop: do outniter=1,maxoutiter
                   d = post_ens - em
                   em = sum(d*d)*r_nanalsm1
                   
-                  if (em .gt. taper_thresh) then
+                  if (cf2_rescale(em, ens_var, ens_mean)) then
                     anal_obchunk(1:nanals,nob2) = d * sqrt(ens_var/em)
                   else
                     anal_obchunk(1:nanals,nob2) = d
@@ -2189,13 +2189,34 @@ post_ens = tc*samp_ens + (one - tc)*post_ens
 em = sum(post_ens)*(one/float(nanals))
 d = post_ens - em
 em = sum(d*d)*(one/float(nanals-1))
-if (em .gt. epsilon(em)) then
+if (cf2_rescale(em, ens_var, ens_mean)) then
   pert = d * sqrt(ens_var/em)
 else
   pert = d
 endif
 
 end subroutine pf_merge_colw
+
+pure logical function cf2_rescale(em, ens_var, ens_mean)
+!------------------------------------------------------------------------
+! v1/CF2 merge (pf_merge = 0, pf_nmoments = 2): rescale the blended
+! perturbations (sample variance em) to the posterior variance ens_var only
+! if their spread is above roundoff. With pf_abs_floors = .false. (default)
+! the test is relative to the variable's scale (10 single-precision ulps of
+! max(|mean|, posterior std)); the absolute epsilon (1.19e-7) used before
+! skipped the rescale for every variable whose variance is below that in
+! its own units (q in kg/kg, ozone, cloud), so their spread shrank at each
+! merge. pf_abs_floors = .true. keeps the old absolute test.
+!------------------------------------------------------------------------
+real(r_single), intent(in) :: em, ens_var, ens_mean
+real(r_single) :: scl
+if (pf_abs_floors) then
+  cf2_rescale = em .gt. epsilon(em)
+else
+  scl = 10.0_r_single*epsilon(em)*max(abs(ens_mean), sqrt(max(ens_var,0.0_r_single)), tiny(em))
+  cf2_rescale = em .gt. scl*scl
+end if
+end function cf2_rescale
 
 subroutine pf_vloc_setup()
 !------------------------------------------------------------------------

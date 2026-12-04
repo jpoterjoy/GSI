@@ -307,6 +307,9 @@ integer(i_kind),public :: pf_qm_moments = 2
 !   (variance floor 1e-12, i.e. a target std of at least 1e-6, gates 1e-5),
 !   meant for O(1) variables: in GSI units they inflated ozone, stratospheric
 !   humidity and cloud fields (std ~1e-10..1e-7) to std 1e-6 (gsi-lpf-v2..v5)
+!   It also sets the v1/CF2 merge (pf_merge 0, pf_nmoments 2) rescale test in
+!   pf.f90 (cf2_rescale): relative by default; .true. = the old absolute
+!   epsilon, which skipped the rescale for q, ozone and cloud (spread collapse).
 logical,public         :: pf_abs_floors = .false.
 ! pf_bounds: nonnegative tracers (q, oz, cw, ql, qi, qr, qs, qg) stay >= 0 in the LPF:
 !   a merged particle < 0 takes its resampled particle; a KDDM-mapped value < 0 keeps
