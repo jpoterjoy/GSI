@@ -251,6 +251,8 @@ real(r_single),allocatable, dimension(:,:,:) :: beta_x, res_x
 real(r_single),allocatable, dimension(:) :: beta_y, res_y
 real(r_single),allocatable, dimension(:,:,:) :: ensmean_chunk_prior_temp
 real(r_single) normdepart, pnge, width
+! oberrvar at or above this marks an ob that failed the background check
+real(r_single), parameter :: oberr_screened = 1.0e30_r_single
 
 allocate(ensmean_chunk_prior_temp(npts_max,ncdim,nbackgrounds))
 
@@ -358,6 +360,16 @@ kdobs=associated(kdtree_obs)
 res_x = one - min_res
 res_y = one - min_res
 max_res = one - min_res
+
+! Obs that failed the background check (enkf_obsmod screenobs sets oberrvar =
+! 1e31) are not assimilated (DART excludes QC-failed obs): skipped in the obs
+! loop (so not binned, never a bin median, not resampled or merged) and no
+! tempering (res_y = 0: beta_y = 0, excluded from max_res and the stop test)
+do nob1=1,numobsperproc(nproc+1)
+  if (oberrvar(indxproc_obs(nproc+1,nob1)) >= oberr_screened) res_y(nob1) = zero
+end do
+if (nproc == 0) write(6,'(a,i9,a)') ' PFSCREEN',count(oberrvar(1:nobstot) >= oberr_screened), &
+     ' obs with oberrvar >= 1e30 (failed background check) skipped'
 
 if (nproc .eq. 0) then
   write(msgstring, '(A,F4.2)') &
@@ -482,6 +494,8 @@ temperingloop: do outniter=1,maxoutiter
         iskip_loc(nob1) = 1
       end if
     end if
+    ! failed background check (oberrvar = 1e31): never assimilated
+    if (oberrvar(nob) >= oberr_screened) iskip_loc(nob1) = 1
 
   end do
 
