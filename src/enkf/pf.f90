@@ -165,6 +165,13 @@ integer, allocatable, dimension(:) :: rcounts, rdispls, rused, icounts, idispls
 ! pf_sample_weights = 1: loop positions of the batches this task resamples
 ! (the decision is the owner's), exchanged to set rflag on all tasks
 integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
+! pf_sample_weights = 1: loop positions of the batches whose sampling ob (the
+! single ob, or the most central ob of a bin) has no tempering left (beta_y = 0)
+! on this task; exchanged to set rflag = -1 on all tasks. As DART (by_on false)
+! such a batch gets no resampling draw and no merge (whatever pf_merge_unresampled)
+integer(i_kind) nfin
+integer(i_kind), allocatable, dimension(:) :: fin_loc, fin_all
+integer, allocatable, dimension(:) :: fcounts, fdispls
 ! pf_sample_weights = 1: the prepass accumulates the running obs-space weights of
 ! this task's obs only while they can still be read: needpos(nob1) is the first
 ! loop position from which the weights of local ob nob1 are no longer used
@@ -173,14 +180,14 @@ integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
 integer(i_kind), allocatable, dimension(:) :: needpos
 ! merge counts of the update pass (print only): merges done, of them with
 ! resampled indices, merges skipped because not resampled (pf_merge_unresampled)
-integer(i_kind) nmdone, nmres, nmskip
+integer(i_kind) nmdone, nmres, nmskip, nmfin
 ! Bins of nearby obs (pf_bin_rho > 0, see pf_make_bins): bin_of(nob) bin of ob
 ! nob (0 = not binned: skipped), bin_n members, bin_lastpos loop position of the
 ! last member, bin_med most central member, centroid bin_xyz/bin_lnp/bin_time,
 ! smallest member scales bin_corrsq/bin_lnsigl/bin_obtimel, bin_oz ozone class
 logical use_bins, single, do_bin
 integer(i_kind) nbins, ib, ibm, npb, nfb, nf2b, jj
-integer(i_kind) nbmdone, nbmres, nbmskip
+integer(i_kind) nbmdone, nbmres, nbmskip, nbmfin
 integer(i_kind), allocatable, dimension(:) :: bin_of, bin_n, bin_lastpos, bin_med, iskip_bins
 real(r_single), allocatable, dimension(:,:) :: bin_xyz
 real(r_single), allocatable, dimension(:) :: bin_lnp, bin_time, bin_corrsq, bin_lnsigl, bin_obtimel, bin_h
@@ -273,6 +280,7 @@ allocate(hwop_loc(nanals,max(1,numobsperproc(nproc+1))),iskip_loc(max(1,numobspe
 allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
 allocate(rflag(nobstot),idx_loc(nanals,max(1,numobsperproc(nproc+1))))
 allocate(pos_loc(max(1,numobsperproc(nproc+1))),needpos(max(1,numobsperproc(nproc+1))))
+allocate(fin_loc(max(1,numobsperproc(nproc+1))),fcounts(numproc),fdispls(numproc))
 allocate(rcounts(numproc),rdispls(numproc),rused(numproc),icounts(numproc),idispls(numproc))
 do np=1,numproc
   ocounts(np) = numobsperproc(np)
@@ -484,9 +492,11 @@ temperingloop: do outniter=1,maxoutiter
     nmdone = 0
     nmres = 0
     nmskip = 0
+    nmfin = 0
     nbmdone = 0
     nbmres = 0
     nbmskip = 0
+    nbmfin = 0
     
     if (nproc .eq. 0) then
       write(msgstring, '(A,I3,A,I3)') &
@@ -575,6 +585,7 @@ temperingloop: do outniter=1,maxoutiter
       rflag = 0
       rcounts = 0
       nloc = 0
+      nfin = 0
       newloc = .true.
       if (pf_sample_weights == 1) then
         ! loop positions after which the prepass weights of each local ob are unused
@@ -621,18 +632,26 @@ temperingloop: do outniter=1,maxoutiter
           npob = iprocob(nob)
           if (nproc == npob .and. single) then
             nob1 = indxob_chunk(nob)
-            w2 = ( real(hwo(1:nanals,nob1),r_double) - log(real(nanals,r_double)*hw + wepsilon) ) &
-                 * beta_y(nob1)
-            w2 = w2 - minval(w2)
-            w2 = exp(-w2)
-            w2 = w2 / sum(w2)
-            if (one < pf_resample_neff*nanals*sum(w2*w2) ) then
-              nloc = nloc + 1
-              pos_loc(nloc) = nobx
-              if (pf_resample == 1) then
-                call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
-              else
-                call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+            if (beta_y(nob1) <= zero) then
+              ! no tempering left (finished ob): no draw, no merge (DART by_on)
+              nfin = nfin + 1
+              fin_loc(nfin) = nobx
+            else
+              w2 = ( real(hwo(1:nanals,nob1),r_double) - log(real(nanals,r_double)*hw + wepsilon) ) &
+                   * beta_y(nob1)
+              w2 = w2 - minval(w2)
+              w2 = exp(-w2)
+              w2 = w2 / sum(w2)
+              ! Neff test robust to roundoff (uniform weights: 1/sum(w2^2) = nanals
+              ! up to a few ulps, which must not count as Neff < nanals)
+              if (one/sum(w2*w2) < pf_resample_neff*nanals*(1.0_r_double - 1.0e-12_r_double)) then
+                nloc = nloc + 1
+                pos_loc(nloc) = nobx
+                if (pf_resample == 1) then
+                  call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
+                else
+                  call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+                end if
               end if
             end if
           end if
@@ -715,17 +734,23 @@ temperingloop: do outniter=1,maxoutiter
               ibm = bin_med(ib)
               if (nproc == iprocob(ibm)) then
                 nob1 = indxob_chunk(ibm)
-                w2 = real(hwo(1:nanals,nob1),r_double) * beta_y(nob1)
-                w2 = w2 - minval(w2)
-                w2 = exp(-w2)
-                w2 = w2 / sum(w2)
-                if (one < pf_resample_neff*nanals*sum(w2*w2) ) then
-                  nloc = nloc + 1
-                  pos_loc(nloc) = nobx
-                  if (pf_resample == 1) then
-                    call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
-                  else
-                    call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+                if (beta_y(nob1) <= zero) then
+                  ! no tempering left for the bin's ob: no draw, no merge (DART by_on)
+                  nfin = nfin + 1
+                  fin_loc(nfin) = nobx
+                else
+                  w2 = real(hwo(1:nanals,nob1),r_double) * beta_y(nob1)
+                  w2 = w2 - minval(w2)
+                  w2 = exp(-w2)
+                  w2 = w2 / sum(w2)
+                  if (one/sum(w2*w2) < pf_resample_neff*nanals*(1.0_r_double - 1.0e-12_r_double)) then
+                    nloc = nloc + 1
+                    pos_loc(nloc) = nobx
+                    if (pf_resample == 1) then
+                      call dart_pf_sample(w2, nanals, idx_loc(:,nloc))
+                    else
+                      call pf_sample(anal_obchunk_prior(1:nanals,nob1), w2, nanals, idx_loc(:,nloc))
+                    end if
                   end if
                 end if
               end if
@@ -780,6 +805,22 @@ temperingloop: do outniter=1,maxoutiter
           rflag(pos_all(n)) = 1
         end do
         deallocate(pos_all)
+        ! loop positions of the finished batches (no draw, no merge): rflag = -1
+        call mpi_allgather(nfin,1,mpi_integer,fcounts,1,mpi_integer,mpi_comm_world,ierr)
+        do np=1,numproc
+          if (np == 1) then
+            fdispls(np) = 0
+          else
+            fdispls(np) = fdispls(np-1) + fcounts(np-1)
+          end if
+        end do
+        allocate(fin_all(max(1,fdispls(numproc)+fcounts(numproc))))
+        call mpi_allgatherv(fin_loc,fcounts(nproc+1),mpi_integer, &
+                            fin_all,fcounts,fdispls,mpi_integer,mpi_comm_world,ierr)
+        do n=1,fdispls(numproc)+fcounts(numproc)
+          rflag(fin_all(n)) = -1
+        end do
+        deallocate(fin_all)
       end if
       tp(4) = mpi_wtime() - tq
       tq = mpi_wtime()
@@ -949,6 +990,10 @@ temperingloop: do outniter=1,maxoutiter
         if (.not. single) then
           ! an ob in a bin of several obs is merged with its bin
           do_update = .false.
+        else if (rflag(nobx) == -1) then
+          ! finished ob (beta_y = 0): no merge (DART)
+          do_update = .false.
+          nmfin = nmfin + 1
         else if (rflag(nobx) /= 1 .and. .not. pf_merge_unresampled) then
           do_update = .false.
           nmskip = nmskip + 1
@@ -1228,6 +1273,10 @@ temperingloop: do outniter=1,maxoutiter
             rused(npb+1) = rused(npb+1) + 1
             indx = idx_all(1:nanals,rdispls(npb+1)+rused(npb+1))
             nbmres = nbmres + 1
+          else if (rflag(nobx) == -1) then
+            ! the bin's ob is finished (beta_y = 0): no merge (DART)
+            do_bin = .false.
+            nbmfin = nbmfin + 1
           else if (pf_merge_unresampled) then
             do nn = 1, nanals
               indx(nn) = nn
@@ -1785,11 +1834,11 @@ temperingloop: do outniter=1,maxoutiter
         print *,nsame,' out of',nobstot,'have same location'
         print *,nrej,' obs rejected by varqc'
         if (pf_diag .or. .not. pf_merge_unresampled .or. use_bins) &
-          write(6,'(a,i3,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' merges',nmdone, &
-               ' (resampled',nmres,'), skipped (not resampled)',nmskip
+          write(6,'(a,i3,a,i9,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' merges',nmdone, &
+               ' (resampled',nmres,'), skipped (not resampled)',nmskip,', skipped (finished, beta_y=0)',nmfin
         if (use_bins) &
-          write(6,'(a,i3,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' bin merges',nbmdone, &
-               ' (resampled',nbmres,'), skipped (not resampled)',nbmskip
+          write(6,'(a,i3,a,i9,a,i9,a,i9,a,i9)') ' PFMERGE it',outniter,' bin merges',nbmdone, &
+               ' (resampled',nbmres,'), skipped (not resampled)',nbmskip,', skipped (finished, beta_y=0)',nbmfin
       end if
       
     endif
@@ -1945,6 +1994,7 @@ deallocate(hwo)
 deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
 deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc,needpos)
+deallocate(fin_loc,fcounts,fdispls)
 deallocate(nvl,lvar,ttap)
 
 ! these allocated in loadbal, no longer needed
