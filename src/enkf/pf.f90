@@ -67,7 +67,7 @@ use loadbal, only: numobsperproc, numptsperproc, indxproc_obs, iprocob, &
                    obtime_chunk, grdloc_chunk, obloc_chunk, &
                    npts_max, anal_obchunk_prior, ensmean_chunk, anal_chunk, &
                    ensmean_chunk_prior
-use controlvec, only: cvars3d,  ncdim, index_pres
+use controlvec, only: cvars3d,  ncdim, index_pres, clevels
 use enkf_obsmod, only: oberrvar, ob, ensmean_ob, obloc, oblnp, &
                   nobstot, nobs_conv, nobs_oz, nobs_sat,&
                   obfit_prior, obfit_post, obsprd_prior, obsprd_post, obtime,&
@@ -85,7 +85,7 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
                   iseed_perturbed_obs, frac_neff, pf_alpha, pf_kddm, pf_bwnorm, &
-                  min_res, max_iter, taperanalperts, pf_beta_solver, pf_minw
+                  min_res, max_iter, taperanalperts, pf_bounds, pf_beta_solver, pf_minw
 use radinfo, only: npred,nusis,nuchan,jpch_rad,predx
 use radbias, only: apply_biascorr, update_biascorr
 use gridinfo, only: nlevs_pres, taper_vert
@@ -101,6 +101,9 @@ implicit none
 
 private
 public :: pf_update
+
+! pf_bounds: columns of nonnegative tracers (set in pf_update)
+logical, allocatable :: lbnd_pf(:)
 
 ! the resampling random sequence is seeded once per run (pf_resample = 1)
 logical, save :: pf_seeded = .false.
@@ -355,6 +358,11 @@ kdobs=associated(kdtree_obs)
 ! algorithm. Here, the PF is forced to go through at least 2 iterations 
 ! for sat radiance loop; beta factors for particle weights are estimated 
 ! on first iteration, thus requiring the minimum number of 2.
+
+! pf_bounds: mask of nonnegative tracer columns
+if (allocated(lbnd_pf)) deallocate(lbnd_pf)
+allocate(lbnd_pf(ncdim))
+call pf_bounds_setup(lbnd_pf)
 
 ! Initialize residuals
 res_x = one - min_res
@@ -1138,6 +1146,10 @@ temperingloop: do outniter=1,maxoutiter
                                         es8, xo8, w2, pf_nmoments)
                   end if
                   ens8 = ens8 + incr8
+                  ! pf_bounds: a merged tracer particle below 0 takes its resampled particle
+                  if (pf_bounds) then
+                    if (lbnd_pf(nn)) where (ens8 < 0.0_r_double) ens8 = es8
+                  end if
                   m8 = sum(ens8)/real(nanals,r_double)
                   ensmean_chunk(i,nn,nb) = real(m8,r_single)
                   anal_chunk(1:nanals,i,nn,nb) = real(ens8 - m8,r_single)
@@ -1418,7 +1430,7 @@ temperingloop: do outniter=1,maxoutiter
                     end if
                     call pf_merge_colw(prior_chunk(1:nanals,i,nn,nb), ensmean_chunk_prior_temp(i,nn,nb), &
                                        anal_chunk(1:nanals,i,nn,nb), ensmean_chunk(i,nn,nb), &
-                                       w2, tv*ws, indx)
+                                       w2, tv*ws, indx, pf_bounds .and. lbnd_pf(nn))
                   end do
                 end do
               end do
@@ -1782,7 +1794,7 @@ temperingloop: do outniter=1,maxoutiter
 !$omp end parallel do
   
       ! Loop through everything in state array
-!$omp parallel do schedule(dynamic,1) private(i,nn,nnn,n,nb,prior_ens,post_ens,w2,em,ws,incr8)
+!$omp parallel do schedule(dynamic,1) private(i,nn,nnn,n,nb,prior_ens,post_ens,samp_ens,w2,em,ws,incr8)
       do i=1,npts_max
         do nb=1,nbackgrounds        
           state_kddm: do nn=1,ncdim
@@ -1811,9 +1823,14 @@ temperingloop: do outniter=1,maxoutiter
               if (pf_kddm == 1 .and. pf_kddm_dart == 0) then
                 call pf_kddm_update2(post_ens,prior_ens,w2)
               else
+                samp_ens = post_ens
                 call dart_pf_kddm_update(real(post_ens,r_double), real(prior_ens,r_double), w2, nanals, &
                                          pf_kddm, real(pf_bwnorm,r_double), incr8)
                 post_ens = real(real(post_ens,r_double) + incr8, r_single)
+                ! pf_bounds: a tracer value KDDM pushes below 0 keeps its pre-KDDM value
+                if (pf_bounds) then
+                  if (lbnd_pf(nn)) where (post_ens < 0.0_r_single .and. samp_ens >= 0.0_r_single) post_ens = samp_ens
+                end if
               end if
               
               if (any(post_ens /= post_ens(1))) then
@@ -2049,6 +2066,24 @@ end if
 
 end subroutine pf_update
 
+subroutine pf_bounds_setup(lb)
+!------------------------------------------------------------------------
+! pf_bounds: lb(nn) = .true. for the control-vector columns of nonnegative
+! tracers (q, oz, cw, ql, qi, qr, qs, qg).
+!------------------------------------------------------------------------
+logical, intent(out) :: lb(ncdim)
+integer(i_kind) :: iv, m
+character(len=2), parameter :: vn(8) = (/ 'q ','oz','cw','ql','qi','qr','qs','qg' /)
+lb = .false.
+if (.not. pf_bounds) return
+do iv=1,8
+  m = getindex(cvars3d, trim(vn(iv)))
+  if (m <= 0) cycle
+  lb(clevels(m-1)+1:clevels(m)) = .true.
+end do
+if (nproc == 0) write(6,'(a,i6,a)') ' PFBOUNDS',count(lb),' bounded (>= 0) control-vector columns'
+end subroutine pf_bounds_setup
+
 subroutine pf_merge_col(prior_pert, prior_mean, pert, mean, wlog, ws, tc, indx)
 !------------------------------------------------------------------------
 ! Merge of one column (state variable or ob prior) for a bin merge: the
@@ -2071,7 +2106,7 @@ call pf_merge_colw(prior_pert, prior_mean, pert, mean, w2, tc, indx)
 
 end subroutine pf_merge_col
 
-subroutine pf_merge_colw(prior_pert, prior_mean, pert, mean, w2, tc, indx)
+subroutine pf_merge_colw(prior_pert, prior_mean, pert, mean, w2, tc, indx, bnd)
 !------------------------------------------------------------------------
 ! pf_merge_col with the normalized moment weights w2 = exp(-wlog*ws)/sum
 ! given (computed once for all variables of a pressure level).
@@ -2080,6 +2115,7 @@ real(r_single), intent(in)    :: prior_pert(nanals), prior_mean, tc
 real(r_double), intent(in)    :: w2(nanals)
 real(r_single), intent(inout) :: pert(nanals), mean
 integer(i_kind), intent(in)   :: indx(nanals)
+logical, intent(in), optional :: bnd   ! pf_bounds: column of a nonnegative tracer
 
 real(r_single) :: prior_ens(nanals), post_ens(nanals), samp_ens(nanals), d(nanals)
 real(r_single) :: ens_mean, ens_var, em
@@ -2105,6 +2141,9 @@ if (pf_merge /= 0 .or. pf_nmoments /= 2) then
     call dart_pf_update(ens8, m8, v8, incr8, nanals, real(tc,r_double), es8, xo8, w2, pf_nmoments)
   end if
   ens8 = ens8 + incr8
+  if (present(bnd)) then
+    if (bnd) where (ens8 < 0.0_r_double) ens8 = es8
+  end if
   m8 = sum(ens8)/real(nanals,r_double)
   mean = real(m8,r_single)
   pert = real(ens8 - m8,r_single)
