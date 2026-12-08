@@ -28,6 +28,7 @@ module pf_tools
 ! Public Subroutines: pf_regularization, pf_regularization_minw, pf_sample,
 !   pf_update, pf_kurt, pf_update_qm, pf_kddm_update, index_sort
 ! Public Functions: random_uniform, pf_seed_value
+! Public Subroutine (GSI only): pf_seed_words (scrambled per-task seed vector)
 !
 ! attributes:
 !   language: f95
@@ -42,7 +43,7 @@ implicit none
 private
 public :: pf_regularization, pf_regularization_minw, pf_sample, pf_update, &
           pf_kurt, pf_update_qm, pf_kddm_update, index_sort, random_uniform, &
-          pf_seed_value
+          pf_seed_value, pf_seed_words
 
 integer, parameter :: r8 = r_double
 
@@ -87,6 +88,48 @@ endif
 pf_seed_value = ran_seed + 100*pf_seed + task + 1
 
 end function pf_seed_value
+
+
+subroutine pf_seed_words(datestring, pf_seed, task, seed)
+!------------------------------------------------------------------------
+! Seed vector of the Fortran generator for the resampling of one task.
+! Every seed word is a hash of (analysis time, pf_seed, task, word index),
+! so the per-task streams are not lattice-correlated: consecutive integer
+! seeds give nearly equal first draws with the ifort generator (A5 audit
+! F5), and with 100*pf_seed + task, task t of pf_seed s had the seed of
+! task t+100 of pf_seed s-1. Deterministic for a given (time, pf_seed, task).
+! The words are in [1, 2147483398], valid for ifort's L'Ecuyer generator.
+!------------------------------------------------------------------------
+character(len=10), intent(in)  :: datestring
+integer(i_kind),   intent(in)  :: pf_seed, task
+integer,           intent(out) :: seed(:)
+integer(8), parameter :: m32 = 4294967295_8
+integer(8) :: h, t0
+integer    :: i
+
+t0 = int(pf_seed_value(datestring, 0, -1), 8)    ! time part only
+do i = 1, size(seed)
+   h = mix32(iand(t0, m32))
+   h = mix32(ieor(h, iand(int(pf_seed,8) + 2654435769_8, m32)))
+   h = mix32(ieor(h, iand(int(task,8) + 1013904223_8, m32)))
+   h = mix32(ieor(h, iand(int(i,8)*2246822519_8, m32)))
+   seed(i) = int(1_8 + mod(h, 2147483398_8))
+end do
+
+contains
+
+function mix32(x0)
+! 32-bit integer finalizer (xor-shift-multiply, multiplier 0x45d9f3b); all
+! intermediate products stay below 2**59, so no integer overflow
+integer(8), intent(in) :: x0
+integer(8) :: mix32, x
+x = iand(x0, m32)
+x = iand(ieor(x, ishft(x,-16)) * 73244475_8, m32)
+x = iand(ieor(x, ishft(x,-16)) * 73244475_8, m32)
+mix32 = ieor(x, ishft(x,-16))
+end function mix32
+
+end subroutine pf_seed_words
 
 
 subroutine index_sort(x, indx, num)

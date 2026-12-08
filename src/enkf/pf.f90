@@ -93,7 +93,7 @@ use sorting, only: quicksort, isort
 use mpeu_util, only: getindex
 use pf_tools, only: dart_pf_regularization => pf_regularization, &
                     dart_pf_regularization_minw => pf_regularization_minw, &
-                    dart_pf_sample => pf_sample, pf_seed_value, &
+                    dart_pf_sample => pf_sample, pf_seed_value, pf_seed_words, &
                     dart_pf_update => pf_update, dart_pf_update_qm => pf_update_qm, index_sort, &
                     dart_pf_kddm_update => pf_kddm_update
 
@@ -221,6 +221,10 @@ real(r_single) tv
 real(r_single), allocatable, dimension(:) :: ttap
 logical w2ok
 logical lastiter, kdgrid, kdobs, do_update, wactive
+! resampling seed (pf_seed_words)
+integer :: nseedw
+integer, allocatable :: seedw(:)
+real(r_double) :: rdiscard
 
 ! New variables for local PF 
 character(8)  :: date
@@ -297,9 +301,20 @@ do np=1,numproc
 end do
 
 ! Seed the random sequence of the resampling once per run (as DART
-! assim_tools_mod.pf.f90 1323-1334: time, task and pf_seed)
+! assim_tools_mod.pf.f90 1323-1334: time, task and pf_seed), with every seed
+! word a hash of (time, pf_seed, task) so the task streams are not correlated
+! (consecutive integer seeds give nearly equal first draws), and the first
+! draws discarded
 if (pf_resample == 1 .and. .not. pf_seeded) then
-  call set_random_seed(pf_seed_value(datestring, pf_seed, nproc), nproc)
+  call random_seed(size = nseedw)
+  allocate(seedw(nseedw))
+  call pf_seed_words(datestring, pf_seed, nproc, seedw)
+  call random_seed(put = seedw)
+  if (nproc == 0) write(6,'(a,i3,a,8(1x,i10))') ' PFSEED pf_seed',pf_seed,' task 0 seed words',seedw(1:min(nseedw,8))
+  deallocate(seedw)
+  do n=1,16
+    call random_number(rdiscard)
+  end do
   pf_seeded = .true.
 end if
 
