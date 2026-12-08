@@ -313,6 +313,11 @@ logical,public         :: pf_abs_floors = .false.
 !   its pre-KDDM value (DART merge path, pf_merge /= 0 or pf_nmoments /= 2).
 !   Reduces to the bootstrap PF (resampled particles only) without localization.
 logical,public :: pf_bounds = .false.
+! pf_bounds_mode (with pf_bounds): 1 a merged particle < 0 takes its resampled particle
+!   (KDDM: keeps its pre-KDDM value); 2 mean-preserving: where any particle of a column is
+!   < 0, clip at 0 and rescale the column by (pre-clip mean)/(clipped mean), so the mean
+!   of the merge/KDDM output is kept (clip only if that mean is <= 0)
+integer,public :: pf_bounds_mode = 1
 ! KDDM (pf_kddm 0 off, 1 extrapolated, 2 bounded). pf_kddm_all: 1 every
 !   weighted variable (default), 0 only where the posterior leaves the prior
 !   range (DART trigger). pf_kddm_dart: 0 the v1 routine (pf_kddm 1 only;
@@ -431,7 +436,7 @@ namelist /ozobs_enkf/sattypes_oz
 namelist /local_pf/pf_flag,frac_neff,pf_alpha,pf_kddm,pf_bwnorm,min_res,max_iter,&
                    pf_profile,pf_diag,pf_beta_solver,pf_minw,&
                    pf_resample,pf_seed,pf_sample_weights,pf_skip_neff,&
-                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,pf_abs_floors,pf_bounds,&
+                   pf_merge,pf_nmoments,pf_qm_moments,pf_kddm_all,pf_kddm_dart,pf_abs_floors,pf_bounds,pf_bounds_mode,&
                    pf_obs_order,pf_dump,pf_merge_unresampled,pf_bin_rho,pf_bin_sametype,&
                    pf_resample_neff,pf_vloc_mode,pf_vloc_sensors,pf_vloc_halfwidth,&
                    pf_vloc_halfwidth_default,pf_vloc_bin

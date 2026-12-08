@@ -85,7 +85,7 @@ use params, only: sprd_tol, datapath, nanals, pf_profile, pf_diag,&
                   zhuberleft,zhuberright,varqc,lupd_satbiasc,huber,univaroz,&
                   nbackgrounds,nhr_anal,fhr_assim,&
                   iseed_perturbed_obs, frac_neff, pf_alpha, pf_kddm, pf_bwnorm, &
-                  min_res, max_iter, taperanalperts, pf_bounds, pf_beta_solver, pf_minw
+                  min_res, max_iter, taperanalperts, pf_bounds, pf_bounds_mode, pf_beta_solver, pf_minw
 use radinfo, only: npred,nusis,nuchan,jpch_rad,predx
 use radbias, only: apply_biascorr, update_biascorr
 use gridinfo, only: nlevs_pres, taper_vert
@@ -1146,9 +1146,9 @@ temperingloop: do outniter=1,maxoutiter
                                         es8, xo8, w2, pf_nmoments)
                   end if
                   ens8 = ens8 + incr8
-                  ! pf_bounds: a merged tracer particle below 0 takes its resampled particle
+                  ! pf_bounds: keep merged tracer particles >= 0 (pf_bound_col, pf_bounds_mode)
                   if (pf_bounds) then
-                    if (lbnd_pf(nn)) where (ens8 < 0.0_r_double) ens8 = es8
+                    if (lbnd_pf(nn)) call pf_bound_col(ens8, es8)
                   end if
                   m8 = sum(ens8)/real(nanals,r_double)
                   ensmean_chunk(i,nn,nb) = real(m8,r_single)
@@ -1827,9 +1827,17 @@ temperingloop: do outniter=1,maxoutiter
                 call dart_pf_kddm_update(real(post_ens,r_double), real(prior_ens,r_double), w2, nanals, &
                                          pf_kddm, real(pf_bwnorm,r_double), incr8)
                 post_ens = real(real(post_ens,r_double) + incr8, r_single)
-                ! pf_bounds: a tracer value KDDM pushes below 0 keeps its pre-KDDM value
+                ! pf_bounds: a tracer value KDDM pushes below 0 (mode 1: keeps its pre-KDDM value; mode 2: clip + rescale to the KDDM mean)
                 if (pf_bounds) then
-                  if (lbnd_pf(nn)) where (post_ens < 0.0_r_single .and. samp_ens >= 0.0_r_single) post_ens = samp_ens
+                  if (lbnd_pf(nn)) then
+                    if (pf_bounds_mode == 2) then
+                      incr8 = real(post_ens,r_double)
+                      call pf_bound_col(incr8, real(samp_ens,r_double))
+                      post_ens = real(incr8,r_single)
+                    else
+                      where (post_ens < 0.0_r_single .and. samp_ens >= 0.0_r_single) post_ens = samp_ens
+                    end if
+                  end if
                 end if
               end if
               
@@ -2066,6 +2074,26 @@ end if
 
 end subroutine pf_update
 
+subroutine pf_bound_col(x, xs)
+!------------------------------------------------------------------------
+! pf_bounds: keep one column of a nonnegative tracer >= 0.
+! mode 1: x < 0 takes xs (resampled particle). mode 2: if any x < 0, clip at 0
+! and rescale by (pre-clip mean)/(clipped mean) (clip only if that mean <= 0).
+!------------------------------------------------------------------------
+real(r_double), intent(inout) :: x(nanals)
+real(r_double), intent(in)    :: xs(nanals)
+real(r_double) :: m0, mc
+if (.not. any(x < 0.0_r_double)) return
+if (pf_bounds_mode == 2) then
+  m0 = sum(x)/real(nanals,r_double)
+  x = max(x, 0.0_r_double)
+  mc = sum(x)/real(nanals,r_double)
+  if (m0 > 0.0_r_double .and. mc > 0.0_r_double) x = x*(m0/mc)
+else
+  where (x < 0.0_r_double) x = xs
+end if
+end subroutine pf_bound_col
+
 subroutine pf_bounds_setup(lb)
 !------------------------------------------------------------------------
 ! pf_bounds: lb(nn) = .true. for the control-vector columns of nonnegative
@@ -2081,7 +2109,7 @@ do iv=1,8
   if (m <= 0) cycle
   lb(clevels(m-1)+1:clevels(m)) = .true.
 end do
-if (nproc == 0) write(6,'(a,i6,a)') ' PFBOUNDS',count(lb),' bounded (>= 0) control-vector columns'
+if (nproc == 0) write(6,'(a,i6,a,i2)') ' PFBOUNDS',count(lb),' bounded (>= 0) control-vector columns, mode',pf_bounds_mode
 end subroutine pf_bounds_setup
 
 subroutine pf_merge_col(prior_pert, prior_mean, pert, mean, wlog, ws, tc, indx)
@@ -2142,7 +2170,7 @@ if (pf_merge /= 0 .or. pf_nmoments /= 2) then
   end if
   ens8 = ens8 + incr8
   if (present(bnd)) then
-    if (bnd) where (ens8 < 0.0_r_double) ens8 = es8
+    if (bnd) call pf_bound_col(ens8, es8)
   end if
   m8 = sum(ens8)/real(nanals,r_double)
   mean = real(m8,r_single)
