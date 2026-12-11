@@ -1210,6 +1210,21 @@ temperingloop: do outniter=1,maxoutiter
                   anal_chunk(1:nanals,i,nn,nb) = d
                 endif
 
+                ! pf_bounds: keep merged tracer particles >= 0 (pf_bound_col, pf_bounds_mode);
+                ! the resampled particle is samp_ens + ens_mean
+                if (pf_bounds) then
+                  if (lbnd_pf(nn)) then
+                    ens8 = real(anal_chunk(1:nanals,i,nn,nb),r_double) + real(ens_mean,r_double)
+                    if (any(ens8 < 0.0_r_double)) then
+                      es8 = real(samp_ens,r_double) + real(ens_mean,r_double)
+                      call pf_bound_col(ens8, es8)
+                      m8 = sum(ens8)/real(nanals,r_double)
+                      ensmean_chunk(i,nn,nb) = real(m8,r_single)
+                      anal_chunk(1:nanals,i,nn,nb) = real(ens8 - m8,r_single)
+                    end if
+                  end if
+                end if
+
               end do state_update ! end loop over the variables of the level
             end do ! end loop over background time levels
           end do ! end loop over pressure levels
@@ -1852,23 +1867,24 @@ temperingloop: do outniter=1,maxoutiter
               end if
 
 !              call pf_kddm_update(post_ens,prior_ens,w2,nanals,pf_bwnorm)
+              samp_ens = post_ens   ! pf_bounds: pre-KDDM values
               if (pf_kddm == 1 .and. pf_kddm_dart == 0) then
                 call pf_kddm_update2(post_ens,prior_ens,w2)
               else
-                samp_ens = post_ens
                 call dart_pf_kddm_update(real(post_ens,r_double), real(prior_ens,r_double), w2, nanals, &
                                          pf_kddm, real(pf_bwnorm,r_double), incr8)
                 post_ens = real(real(post_ens,r_double) + incr8, r_single)
-                ! pf_bounds: a tracer value KDDM pushes below 0 (mode 1: keeps its pre-KDDM value; mode 2: clip + rescale to the KDDM mean)
-                if (pf_bounds) then
-                  if (lbnd_pf(nn)) then
-                    if (pf_bounds_mode == 2) then
-                      incr8 = real(post_ens,r_double)
-                      call pf_bound_col(incr8, real(samp_ens,r_double))
-                      post_ens = real(incr8,r_single)
-                    else
-                      where (post_ens < 0.0_r_single .and. samp_ens >= 0.0_r_single) post_ens = samp_ens
-                    end if
+              end if
+              ! pf_bounds: a tracer value KDDM (either routine) pushes below 0 (mode 1:
+              ! keeps its pre-KDDM value; mode 2: clip + rescale to the KDDM mean)
+              if (pf_bounds) then
+                if (lbnd_pf(nn)) then
+                  if (pf_bounds_mode == 2) then
+                    incr8 = real(post_ens,r_double)
+                    call pf_bound_col(incr8, real(samp_ens,r_double))
+                    post_ens = real(incr8,r_single)
+                  else
+                    where (post_ens < 0.0_r_single .and. samp_ens >= 0.0_r_single) post_ens = samp_ens
                   end if
                 end if
               end if
@@ -2227,6 +2243,19 @@ if (cf2_rescale(em, ens_var, ens_mean)) then
 else
   pert = d
 endif
+! pf_bounds: keep merged tracer particles >= 0; the resampled particle is samp_ens + ens_mean
+if (present(bnd)) then
+  if (bnd) then
+    ens8 = real(pert,r_double) + real(ens_mean,r_double)
+    if (any(ens8 < 0.0_r_double)) then
+      es8 = real(samp_ens,r_double) + real(ens_mean,r_double)
+      call pf_bound_col(ens8, es8)
+      m8 = sum(ens8)/real(nanals,r_double)
+      mean = real(m8,r_single)
+      pert = real(ens8 - m8,r_single)
+    end if
+  end if
+end if
 
 end subroutine pf_merge_colw
 
