@@ -295,12 +295,13 @@ integer(i_kind),public :: pf_sample_weights = 0
 real(r_single),public  :: pf_skip_neff = 0.99
 ! pf_merge: how resampled and current particles are merged: 0 fit pf_nmoments
 !   moments, 1 rank quantile mapping (DART pf_update_qm). pf_nmoments: 2 mean
-!   and variance (default; with pf_merge = 0 the v1 algebra), 3 adds skewness,
-!   4 adds kurtosis (Cornish-Fisher with reliability shrinkage, DART pf_update).
+!   and variance (with pf_merge = 0 the v1/CF2 algebra), 3 adds skewness,
+!   4 adds kurtosis (Cornish-Fisher with reliability shrinkage, DART pf_update;
+!   default since 2026-12-11, CF4 with pf_merge = 0).
 !   pf_qm_moments (pf_merge = 1): 2 shift and scale to the posterior mean and
 !   variance (default), 1 shift to the mean, 0 as mapped.
 integer(i_kind),public :: pf_merge = 0
-integer(i_kind),public :: pf_nmoments = 2
+integer(i_kind),public :: pf_nmoments = 4
 integer(i_kind),public :: pf_qm_moments = 2
 ! pf_abs_floors: .false. (default) the merges' (pf_tools pf_update and
 !   pf_update_qm) zero-spread tests, variance floor and skewness/kurtosis gates
