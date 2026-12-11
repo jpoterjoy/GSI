@@ -175,6 +175,13 @@ integer(i_kind), allocatable, dimension(:) :: pos_loc, pos_all
 integer(i_kind) nfin
 integer(i_kind), allocatable, dimension(:) :: fin_loc, fin_all
 integer, allocatable, dimension(:) :: fcounts, fdispls
+! pf_sample_weights = 0: the resampling decision is taken on every task, so the
+! finished flags (beta_y = 0) of all obs are gathered before the update pass:
+! finy_loc(nob1) of this task's obs, finy(nob) global. A batch (of co-located
+! obs) whose obs are all finished gets rflag = -1 (no draw, no merge); bact =
+! some ob of the current batch still has tempering left
+integer(i_kind), allocatable, dimension(:) :: finy_loc, finy_g, finy
+logical bact
 ! pf_sample_weights = 1: the prepass accumulates the running obs-space weights of
 ! this task's obs only while they can still be read: needpos(nob1) is the first
 ! loop position from which the weights of local ob nob1 are no longer used
@@ -290,6 +297,7 @@ allocate(ocounts(numproc),odispls(numproc),wcounts(numproc),wdispls(numproc))
 allocate(rflag(nobstot),idx_loc(nanals,max(1,numobsperproc(nproc+1))))
 allocate(pos_loc(max(1,numobsperproc(nproc+1))),needpos(max(1,numobsperproc(nproc+1))))
 allocate(fin_loc(max(1,numobsperproc(nproc+1))),fcounts(numproc),fdispls(numproc))
+allocate(finy_loc(max(1,numobsperproc(nproc+1))),finy_g(nobstot),finy(nobstot))
 allocate(rcounts(numproc),rdispls(numproc),rused(numproc),icounts(numproc),idispls(numproc))
 do np=1,numproc
   ocounts(np) = numobsperproc(np)
@@ -624,6 +632,19 @@ temperingloop: do outniter=1,maxoutiter
       nloc = 0
       nfin = 0
       newloc = .true.
+      bact = .false.
+      if (pf_sample_weights /= 1) then
+        ! finished flags (beta_y = 0, set by the owner in pass 1) of all obs
+        do nob1=1,numobsperproc(nproc+1)
+          finy_loc(nob1) = 0
+          if (beta_y(nob1) <= zero) finy_loc(nob1) = 1
+        end do
+        call mpi_allgatherv(finy_loc,ocounts(nproc+1),mpi_integer, &
+                            finy_g,ocounts,odispls,mpi_integer,mpi_comm_world,ierr)
+        do nob=1,nobstot
+          finy(nob) = finy_g(colpos(nob))
+        end do
+      end if
       if (pf_sample_weights == 1) then
         ! loop positions after which the prepass weights of each local ob are unused
         needpos = 0
@@ -654,6 +675,9 @@ temperingloop: do outniter=1,maxoutiter
         end if
         hw = hw + hwop(1:nanals,colpos(nob))
         hw = hw - minval(hw)
+        if (pf_sample_weights /= 1) then
+          if (finy(nob) == 0) bact = .true.
+        end if
         if ( rnear .lt. taper_thresh ) cycle prepass
         hw = exp(-hw)
         hw = hw / sum(hw)
@@ -663,7 +687,7 @@ temperingloop: do outniter=1,maxoutiter
           ! DART sampling weights (assim_tools_mod.pf.f90 1356-1371): the owner
           ! resamples from the ob's tempered accumulated obs-space weights,
           ! including the batch likelihood with localization 1, when their
-          ! Neff < 0.98 nanals. hwo is the owner's running sum of the update
+          ! Neff < pf_resample_neff*nanals. hwo is the owner's running sum of the update
           ! pass, accumulated here without the updates (as obs_update below).
           ! (an ob in a bin of several obs is resampled with its bin, below)
           npob = iprocob(nob)
@@ -799,7 +823,14 @@ temperingloop: do outniter=1,maxoutiter
 
         end if
 
-        if (one < 0.99_r_single*nanals*sum(hw*hw) ) then
+        ! pf_sample_weights = 0: a batch whose obs are all finished (beta_y = 0)
+        ! gets no draw and no merge (rflag = -1, as the pf_sample_weights = 1
+        ! path and DART); otherwise it is resampled if the Neff of its
+        ! likelihood is below pf_resample_neff*nanals (was 0.99 hard-coded),
+        ! with the roundoff-robust test of the pf_sample_weights = 1 path
+        if (.not. bact) then
+          rflag(nobx) = -1
+        else if (one/sum(hw*hw) < pf_resample_neff*nanals*(1.0_r_double - 1.0e-12_r_double)) then
           npob = iprocob(nob)
           rflag(nobx) = 1
           rcounts(npob+1) = rcounts(npob+1) + 1
@@ -814,6 +845,7 @@ temperingloop: do outniter=1,maxoutiter
             end if
           end if
         end if
+        bact = .false.
         hw = zero
       end do prepass
       hw = zero
@@ -2049,6 +2081,7 @@ deallocate(hwop)
 deallocate(colpos,iskip_g,hwop_loc,iskip_loc,ocounts,odispls,wcounts,wdispls)
 deallocate(rflag,idx_loc,rcounts,rdispls,rused,icounts,idispls,pos_loc,needpos)
 deallocate(fin_loc,fcounts,fdispls)
+deallocate(finy_loc,finy_g,finy)
 deallocate(nvl,lvar,ttap)
 
 ! these allocated in loadbal, no longer needed
