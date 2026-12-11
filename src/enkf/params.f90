@@ -274,9 +274,10 @@ logical,public         :: pf_diag = .false.
 ! S2 options (DART LPF numerics, see pf_tools.f90); the defaults reproduce v1.
 ! pf_beta_solver: 0 bisection (default), 1 safeguarded Newton (DART pf_regularization)
 integer(i_kind),public :: pf_beta_solver = 0
-! pf_minw: 0 off (default), 1 temper each ob's likelihood so its smallest
-!   normalized weight is at least 1e-15/nanals (DART pf_regularization_minw)
-integer(i_kind),public :: pf_minw = 0
+! pf_minw: 0 off, 1 temper each ob's likelihood so its smallest
+!   normalized weight is at least 1e-15/nanals (DART pf_regularization_minw;
+!   default since 2026-12-11, the floor used by DART, JEDI, DAPyr, MATLAB)
+integer(i_kind),public :: pf_minw = 1
 ! pf_resample: 0 deterministic systematic resampling sorted by hx (default),
 !   1 random systematic resampling, survivors keep their index, duplicates
 !   shuffled (DART pf_sample). pf_seed: offset of the random seed (seed =
@@ -286,7 +287,7 @@ integer(i_kind),public :: pf_seed = 0
 ! pf_sample_weights: weights the resampling at an ob (batch of co-located obs)
 !   draws from: 0 the batch's own likelihood (default), 1 the tempered
 !   accumulated obs-space weights of the ob including the batch's likelihood,
-!   resampling only if their Neff < 0.98 nanals (DART assim_tools_mod.pf.f90 1360)
+!   resampling only if their Neff < pf_resample_neff*nanals (DART assim_tools_mod.pf.f90 1360)
 integer(i_kind),public :: pf_sample_weights = 0
 ! pf_skip_neff: an ob whose own likelihood has Neff > pf_skip_neff*nanals is
 !   skipped in a tempering iteration (default 0.99); >= 1 turns the skip off
@@ -355,12 +356,14 @@ real(r_single),public  :: pf_bin_rho = 0.0
 !   their own vertical localization later); .false. (default) any obs (but
 !   with univaroz ozone obs only with ozone obs)
 logical,public         :: pf_bin_sametype = .false.
-! pf_resample_neff: with pf_sample_weights = 1, an ob (or a bin of several obs)
-!   is resampled only if the Neff of its tempered accumulated weights is below
-!   pf_resample_neff * nanals (DART pf_resample_neff, DART commit bdf34823e;
-!   DART default now 1.0 = always unless the weights are exactly uniform).
-!   Default 0.98 = the test hard-coded so far (GSI v3 and DART before bdf34823e).
-real(r_double),public  :: pf_resample_neff = 0.98_r_double
+! pf_resample_neff: an ob (or a bin / batch of several obs) is resampled only
+!   if the Neff of its sampling weights is below pf_resample_neff * nanals
+!   (pf_sample_weights = 1: its tempered accumulated weights; 0: the batch
+!   likelihood, before 2026-12-11 a hard-coded 0.99). DART pf_resample_neff,
+!   DART commit bdf34823e. Default 1.0 (since 2026-12-11, as DART and JEDI) =
+!   always, unless the weights are uniform up to roundoff. Obs with no
+!   tempering left (beta_y = 0) are never resampled or merged.
+real(r_double),public  :: pf_resample_neff = 1.0_r_double
 ! pf_vloc_mode: vertical localization of radiances in the LPF.
 !   0 (default): GC in log-p about the peak of the weighting function
 !     (Press_Max_Weight_Function), cutoff lnsigcutoffsat*, as before.
